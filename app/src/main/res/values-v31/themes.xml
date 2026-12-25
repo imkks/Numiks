@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PiDangal" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#070812</item>
+        <item name="android:statusBarColor">#070812</item>
+        <item name="android:navigationBarColor">#070812</item>
+        <!-- Android 12+ splash: Midnight Arena background + π launcher icon -->
+        <item name="android:windowSplashScreenBackground">#070812</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

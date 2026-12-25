@@ -1,0 +1,34 @@
+*.iml
+.gradle/
+.gradle-home/
+local.properties
+/build
+/app/build
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+.kotlin/
+.gradle-home/
+keystore.properties
+*.jks
+*.keystore
+
+# IDE / OS
+.idea/
+*.iws
+.DS_Store
+Thumbs.db
+
+# Build / logs
+*.log
+.gradle-user-home/
+out/
+
+# Secrets / signing (never commit)
+*.pem
+*.p12
+.env
+.env.*
+google-services.json

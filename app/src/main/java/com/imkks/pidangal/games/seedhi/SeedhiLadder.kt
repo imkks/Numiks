@@ -1,0 +1,403 @@
+package com.imkks.pidangal.games.seedhi
+
+import com.imkks.pidangal.domain.Economy
+import java.time.LocalDate
+
+/**
+ * Pi Seedhi ladder definitions + economy state machine (plan §4.4, §4.8).
+ *
+ * Shape of the ladder (authored, transparent):
+ * - A **club** is [LEVELS_PER_CLUB] levels; completing a club pays
+ *   [Economy.SEEDHI_CLUB_COMPLETE_PIES] Pies once (idempotency key in the
+ *   result, ledger insert-ignore does the rest).
+ * - A **level** is [PUZZLES_PER_LEVEL] puzzles of one type; the type rotates
+ *   Queens → Tango → Zip → Sudoku-mini → Flip Match by level, so every club
+ *   contains each type exactly twice and the club finale (level 10, 20, …)
+ *   is always Flip Match.
+ * - Grid size and difficulty scale with the club and cap at club 5
+ *   (Queens 5×5 → 8×8, Tango 4×4 → 8×8, …); past the cap the ladder is
+ *   endless at max difficulty with fresh deterministic seeds per puzzle.
+ * - Every solve pays [Economy.SEEDHI_SOLVE_XP] × combo multiplier. Combo is
+ *   the count of consecutive solves; the multiplier steps ×1 → ×2 at a
+ *   3-streak and ×3 at a 5-streak (one perfect level). Combo does not carry
+ *   across days (plan: idle-reset next day) and a skip resets it.
+ * - Hints: first hint on a puzzle is free, then
+ *   [Economy.SEEDHI_HINT_COST_PIES] Pies each. Skips: [FREE_SKIPS_PER_DAY]
+ *   free per day, then [Economy.EXTRA_SKIP_COST_PIES] Pies each.
+ *
+ * This file is a pure state machine: it never touches the DB or the ledger.
+ * Callers persist [SeedhiState] (it mirrors `SeedhiProgress` plus
+ * [SeedhiState.hintsUsed] / [SeedhiState.lastSolveDate], which the entity
+ * does not carry yet) and credit/spend Pies/XP using the amounts and
+ * idempotency keys returned in the result objects. A spend the balance
+ * cannot cover is rejected with the state unchanged — the caller shows the
+ * insufficient-Pies sheet; nothing here can drive a balance negative.
+ */
+
+/** Puzzle types in ladder rotation order. */
+enum class SeedhiPuzzleType(val displayName: String) {
+    QUEENS("Queens"),
+    TANGO("Tango"),
+    ZIP("Zip"),
+    SUDOKU_MINI("Sudoku Mini"),
+    FLIP_MATCH("Flip Match"),
+}
+
+/**
+ * One ladder level. [gridSize] is the headline board dimension (Queens/
+ * Tango/Zip/Sudoku-mini are square; for Flip Match it is the column count
+ * and [rows] × [cols] gives the card grid). [difficulty] is 1..5.
+ * [seed] is the level's base seed; per-puzzle seeds come from
+ * [SeedhiLadder.puzzleSeed].
+ */
+data class SeedhiLevelDef(
+    val level: Int,
+    val club: Int,
+    val levelInClub: Int,
+    val type: SeedhiPuzzleType,
+    val gridSize: Int,
+    val rows: Int,
+    val cols: Int,
+    val difficulty: Int,
+    val seed: Long,
+) {
+    /** True for level 10, 20, … — finishing it completes the club. */
+    val isClubFinale: Boolean get() = levelInClub == SeedhiLadder.LEVELS_PER_CLUB
+
+    /** Card pairs for Flip Match levels; 0 for other types. */
+    val pairs: Int get() = if (type == SeedhiPuzzleType.FLIP_MATCH) rows * cols / 2 else 0
+}
+
+/**
+ * Persistable ladder state. [level] ≥ 1, [puzzleIdx] in
+ * 0 until [SeedhiLadder.PUZZLES_PER_LEVEL], [combo] = consecutive solves in
+ * the current run, [hintsUsed] = hints taken on the current puzzle,
+ * [skipsDate]/[skipsUsed] = free-skip counter for that local date
+ * (`yyyy-MM-dd`, "" before the first skip), [lastSolveDate] = local date of
+ * the last solve (`yyyy-MM-dd`, "" if none) for the daily combo reset.
+ */
+data class SeedhiState(
+    val level: Int = 1,
+    val puzzleIdx: Int = 0,
+    val combo: Int = 0,
+    val hintsUsed: Int = 0,
+    val skipsDate: String = "",
+    val skipsUsed: Int = 0,
+    val lastSolveDate: String = "",
+)
+
+/** Outcome of [SeedhiLadder.onSolve]; [state] is the next state to persist. */
+data class SeedhiSolveResult(
+    val state: SeedhiState,
+    val xpAwarded: Int,
+    val comboAfter: Int,
+    val comboMultiplier: Int,
+    val levelCompleted: Boolean,
+    val clubCompleted: Boolean,
+    val piesAwarded: Int,
+    /** Ledger idempotency key for the XP award (unique per puzzle). */
+    val xpKey: String,
+    /** Ledger idempotency key for the club Pies, null unless [clubCompleted]. */
+    val piesKey: String?,
+)
+
+/**
+ * Outcome of [SeedhiLadder.onSkip]. When [accepted] is false the balance
+ * could not cover a paid skip and [state] equals the input state.
+ * [previousState] is kept so the UI can offer undo (plan: skips are
+ * undoable) by restoring it and refunding [piesSpent] if it was > 0.
+ */
+data class SeedhiSkipResult(
+    val accepted: Boolean,
+    val state: SeedhiState,
+    val previousState: SeedhiState,
+    val freeSkip: Boolean,
+    val piesSpent: Int,
+    val freeSkipsRemainingToday: Int,
+    val levelCompleted: Boolean,
+    val clubCompleted: Boolean,
+    val piesAwarded: Int,
+    val piesKey: String?,
+)
+
+/** Outcome of [SeedhiLadder.onHint]; rejected hints leave the state unchanged. */
+data class SeedhiHintResult(
+    val accepted: Boolean,
+    val state: SeedhiState,
+    val freeHint: Boolean,
+    val piesSpent: Int,
+)
+
+object SeedhiLadder {
+
+    const val LEVELS_PER_CLUB = 10
+    const val PUZZLES_PER_LEVEL = 5
+    const val FREE_SKIPS_PER_DAY = 5
+    const val FREE_HINTS_PER_PUZZLE = 1
+
+    /** Combo streak at which the XP multiplier steps to ×2 / ×3. */
+    const val COMBO_X2_STREAK = 3
+    const val COMBO_X3_STREAK = 5
+    const val MAX_COMBO_MULTIPLIER = 3
+
+    // ---- Level definitions ------------------------------------------------
+
+    /** Club containing [level] (levels 1–10 → club 1, 11–20 → club 2, …). */
+    fun clubForLevel(level: Int): Int = (level.coerceAtLeast(1) - 1) / LEVELS_PER_CLUB + 1
+
+    /** Position of [level] inside its club, 1..[LEVELS_PER_CLUB]. */
+    fun levelInClub(level: Int): Int = (level.coerceAtLeast(1) - 1) % LEVELS_PER_CLUB + 1
+
+    /** Puzzle type for [level]: plain rotation, level 1 = Queens. */
+    fun typeForLevel(level: Int): SeedhiPuzzleType =
+        SeedhiPuzzleType.entries[(level.coerceAtLeast(1) - 1) % SeedhiPuzzleType.entries.size]
+
+    /** Difficulty band 1..5 for [level]; rises one band per club, then caps. */
+    fun difficultyForLevel(level: Int): Int = clubForLevel(level).coerceAtMost(5)
+
+    /** Full definition of [level] (level < 1 clamps to level 1). */
+    fun levelDef(level: Int): SeedhiLevelDef {
+        val lvl = level.coerceAtLeast(1)
+        val club = clubForLevel(lvl)
+        val type = typeForLevel(lvl)
+        // Board dimensions per type, scaling with club and capping.
+        // Flip Match grids always have an even cell count (whole pairs).
+        val (rows, cols) = when (type) {
+            SeedhiPuzzleType.QUEENS -> {
+                val n = (4 + club).coerceAtMost(8) // 5,6,7,8,8…
+                n to n
+            }
+            SeedhiPuzzleType.TANGO -> {
+                val n = when (club) {
+                    1 -> 4
+                    2, 3 -> 6
+                    else -> 8
+                }
+                n to n
+            }
+            SeedhiPuzzleType.ZIP -> {
+                val n = (4 + club).coerceAtMost(8) // 5,6,7,8,8…
+                n to n
+            }
+            SeedhiPuzzleType.SUDOKU_MINI -> {
+                val n = if (club == 1) 4 else 6
+                n to n
+            }
+            SeedhiPuzzleType.FLIP_MATCH -> when (club) {
+                1 -> 3 to 4 // 6 pairs
+                2 -> 4 to 4 // 8 pairs
+                3 -> 4 to 5 // 10 pairs
+                else -> 4 to 6 // 12 pairs
+            }
+        }
+        return SeedhiLevelDef(
+            level = lvl,
+            club = club,
+            levelInClub = levelInClub(lvl),
+            type = type,
+            gridSize = cols,
+            rows = rows,
+            cols = cols,
+            difficulty = difficultyForLevel(lvl),
+            seed = seedForLevel(lvl),
+        )
+    }
+
+    /** Definitions for a window of levels, e.g. for the journey-map UI. */
+    fun levelDefs(fromLevel: Int, count: Int): List<SeedhiLevelDef> =
+        (0 until count.coerceAtLeast(0)).map { levelDef(fromLevel.coerceAtLeast(1) + it) }
+
+    /**
+     * Deterministic base seed for [level] (splitmix64 of the level number,
+     * salted per puzzle type so types never share a stream).
+     */
+    fun seedForLevel(level: Int): Long {
+        val lvl = level.coerceAtLeast(1)
+        return splitMix64(lvl.toLong() * GOLDEN + typeForLevel(lvl).ordinal.toLong() * TYPE_SALT)
+    }
+
+    /** Deterministic seed for one puzzle of a level; feed it to the engine. */
+    fun puzzleSeed(level: Int, puzzleIdx: Int): Long =
+        splitMix64(seedForLevel(level) + puzzleIdx.coerceAtLeast(0).toLong() * PUZZLE_SALT)
+
+    /** Definition of the level [state] is currently on. */
+    fun currentDef(state: SeedhiState): SeedhiLevelDef = levelDef(state.level)
+
+    /** Seed of the puzzle [state] is currently on. */
+    fun currentPuzzleSeed(state: SeedhiState): Long = puzzleSeed(state.level, state.puzzleIdx)
+
+    // ---- Combo ------------------------------------------------------------
+
+    /**
+     * XP multiplier for a solve that extends the streak to [comboStreak]
+     * (including that solve): streak 1–2 → ×1, 3–4 → ×2, 5+ → ×3.
+     */
+    fun comboMultiplier(comboStreak: Int): Int = when {
+        comboStreak >= COMBO_X3_STREAK -> MAX_COMBO_MULTIPLIER
+        comboStreak >= COMBO_X2_STREAK -> 2
+        else -> 1
+    }
+
+    /**
+     * Combo that is actually live on [today]: a combo built on an earlier
+     * day has idled out (plan §4.4), so it reads as 0 until the next solve.
+     */
+    fun effectiveCombo(state: SeedhiState, today: LocalDate): Int =
+        if (state.lastSolveDate == today.toString()) state.combo.coerceAtLeast(0) else 0
+
+    /** Free skips left on [today] (counter resets when the date rolls over). */
+    fun freeSkipsRemaining(state: SeedhiState, today: LocalDate): Int {
+        val used = if (state.skipsDate == today.toString()) state.skipsUsed else 0
+        return (FREE_SKIPS_PER_DAY - used).coerceAtLeast(0)
+    }
+
+    /** Pies the next hint on the current puzzle would cost (0 = free hint). */
+    fun nextHintCost(state: SeedhiState): Int =
+        if (state.hintsUsed < FREE_HINTS_PER_PUZZLE) 0 else Economy.SEEDHI_HINT_COST_PIES
+
+    /** Pies a skip right now would cost (0 while free skips remain today). */
+    fun nextSkipCost(state: SeedhiState, today: LocalDate): Int =
+        if (freeSkipsRemaining(state, today) > 0) 0 else Economy.EXTRA_SKIP_COST_PIES
+
+    // ---- Transitions ------------------------------------------------------
+
+    /**
+     * Record a solve of the current puzzle on [today]: combo grows (from 0
+     * if the last solve was on an earlier day), XP = 15 × multiplier, and
+     * the ladder advances one puzzle — rolling into the next level after
+     * [PUZZLES_PER_LEVEL] puzzles and paying club Pies when a club finale
+     * level is finished. Hints reset for the new puzzle.
+     */
+    fun onSolve(state: SeedhiState, today: LocalDate): SeedhiSolveResult {
+        val comboAfter = effectiveCombo(state, today) + 1
+        val multiplier = comboMultiplier(comboAfter)
+        val advanced = advance(state)
+        val clubCompleted = advanced.levelCompleted && levelDef(state.level).isClubFinale
+        return SeedhiSolveResult(
+            state = advanced.state.copy(combo = comboAfter, lastSolveDate = today.toString()),
+            xpAwarded = Economy.SEEDHI_SOLVE_XP * multiplier,
+            comboAfter = comboAfter,
+            comboMultiplier = multiplier,
+            levelCompleted = advanced.levelCompleted,
+            clubCompleted = clubCompleted,
+            piesAwarded = if (clubCompleted) Economy.SEEDHI_CLUB_COMPLETE_PIES else 0,
+            xpKey = xpKey(state.level, state.puzzleIdx),
+            piesKey = if (clubCompleted) clubKey(clubForLevel(state.level)) else null,
+        )
+    }
+
+    /**
+     * Skip the current puzzle. Free while today's free skips last, then
+     * [Economy.EXTRA_SKIP_COST_PIES] Pies; rejected (state unchanged) when
+     * [piesBalance] cannot cover a paid skip. A skip advances the ladder
+     * exactly like a solve but pays no XP and resets the combo. Club Pies
+     * still pay when the skip finishes a club — the skip was already paid
+     * for in allowance/Pies, and stranding the club reward forever would
+     * punish using a sanctioned feature (the idempotency key prevents any
+     * double-pay).
+     */
+    fun onSkip(state: SeedhiState, today: LocalDate, piesBalance: Int): SeedhiSkipResult {
+        val freeRemainingBefore = freeSkipsRemaining(state, today)
+        val free = freeRemainingBefore > 0
+        val cost = if (free) 0 else Economy.EXTRA_SKIP_COST_PIES
+        if (piesBalance < cost) {
+            return SeedhiSkipResult(
+                accepted = false,
+                state = state,
+                previousState = state,
+                freeSkip = false,
+                piesSpent = 0,
+                freeSkipsRemainingToday = freeRemainingBefore,
+                levelCompleted = false,
+                clubCompleted = false,
+                piesAwarded = 0,
+                piesKey = null,
+            )
+        }
+        val usedToday = if (state.skipsDate == today.toString()) state.skipsUsed else 0
+        val advanced = advance(state)
+        val clubCompleted = advanced.levelCompleted && levelDef(state.level).isClubFinale
+        val next = advanced.state.copy(
+            combo = 0,
+            skipsDate = today.toString(),
+            skipsUsed = usedToday + 1,
+        )
+        return SeedhiSkipResult(
+            accepted = true,
+            state = next,
+            previousState = state,
+            freeSkip = free,
+            piesSpent = cost,
+            freeSkipsRemainingToday = freeSkipsRemaining(next, today),
+            levelCompleted = advanced.levelCompleted,
+            clubCompleted = clubCompleted,
+            piesAwarded = if (clubCompleted) Economy.SEEDHI_CLUB_COMPLETE_PIES else 0,
+            piesKey = if (clubCompleted) clubKey(clubForLevel(state.level)) else null,
+        )
+    }
+
+    /**
+     * Take a hint on the current puzzle: first one free, then
+     * [Economy.SEEDHI_HINT_COST_PIES] Pies; rejected (state unchanged) when
+     * [piesBalance] cannot cover it. What the hint *shows* is the puzzle
+     * engine's business (each engine exposes its solution for hint cells).
+     */
+    fun onHint(state: SeedhiState, piesBalance: Int): SeedhiHintResult {
+        val cost = nextHintCost(state)
+        if (piesBalance < cost) {
+            return SeedhiHintResult(
+                accepted = false,
+                state = state,
+                freeHint = false,
+                piesSpent = 0,
+            )
+        }
+        return SeedhiHintResult(
+            accepted = true,
+            state = state.copy(hintsUsed = state.hintsUsed + 1),
+            freeHint = cost == 0,
+            piesSpent = cost,
+        )
+    }
+
+    // ---- Ledger keys ------------------------------------------------------
+
+    /** XP award key for one puzzle; unique per (level, puzzle) forever. */
+    fun xpKey(level: Int, puzzleIdx: Int): String = "seedhi:xp:$level:$puzzleIdx"
+
+    /** Club-complete Pies key; once per club, ever. */
+    fun clubKey(club: Int): String = "seedhi:club:$club:complete"
+
+    // ---- Internals --------------------------------------------------------
+
+    private class Advanced(val state: SeedhiState, val levelCompleted: Boolean)
+
+    /** Move one puzzle forward, rolling into the next level; hints reset. */
+    private fun advance(state: SeedhiState): Advanced {
+        val level = state.level.coerceAtLeast(1)
+        val idx = state.puzzleIdx.coerceIn(0, PUZZLES_PER_LEVEL - 1)
+        return if (idx + 1 >= PUZZLES_PER_LEVEL) {
+            Advanced(
+                state = state.copy(level = level + 1, puzzleIdx = 0, hintsUsed = 0),
+                levelCompleted = true,
+            )
+        } else {
+            Advanced(
+                state = state.copy(level = level, puzzleIdx = idx + 1, hintsUsed = 0),
+                levelCompleted = false,
+            )
+        }
+    }
+
+    private const val GOLDEN: Long = -7046029254386353131L // 0x9E3779B97F4A7C15
+    private const val TYPE_SALT: Long = 0x2545F4914F6CDD1DL
+    private const val PUZZLE_SALT: Long = -4658895280553007687L // 0xBF58476D1CE4E5B9
+
+    /** splitmix64 finalizer — deterministic, well-distributed seeds. */
+    private fun splitMix64(x0: Long): Long {
+        var x = x0 + GOLDEN
+        x = (x xor (x ushr 30)) * -4658895280553007687L
+        x = (x xor (x ushr 27)) * -7723592293110705685L
+        return x xor (x ushr 31)
+    }
+}

@@ -1,0 +1,132 @@
+package com.imkks.pidangal.feature
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ActivityScenario
+import androidx.test.core.app.ApplicationProvider
+import com.imkks.pidangal.data.*
+import com.imkks.pidangal.design.ArenaBackground
+import com.imkks.pidangal.design.PiDangalTheme
+import com.imkks.pidangal.domain.PresetSample
+import com.imkks.pidangal.games.bots.BotProfile
+import kotlinx.coroutines.runBlocking
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.TimeUnit
+
+/**
+ * Manual screenshot capture for docs/Play listing (Batch 8 refresh).
+ * Ignored in normal runs: native-graphics renders are minutes-slow.
+ * Run explicitly: ./run-gradle.sh :app:testDebugUnitTest --tests '*ScreenshotTest*'
+ * (remove @Ignore locally or use -D... ; see README). Reduced motion is on
+ * so captures are deterministic and flame/combo animations don't block idle.
+ */
+@org.junit.Ignore("manual screenshot capture: native-graphics renders are minutes-slow on this VM")
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w411dp-h891dp-xhdpi")
+class ScreenshotTest {
+
+    private fun shot(name: String, content: @Composable () -> Unit) {
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    PiDangalTheme(reducedMotion = true) {
+                        ArenaBackground { Box(Modifier.size(411.dp, 891.dp)) { content() } }
+                    }
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(700, TimeUnit.MILLISECONDS)
+                val view = activity.window.decorView
+                val w = 822; val h = 1782
+                view.measure(
+                    android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY),
+                )
+                view.layout(0, 0, w, h)
+                shadowOf(Looper.getMainLooper()).idleFor(300, TimeUnit.MILLISECONDS)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(bmp))
+                val dir = File("../docs/screenshots").apply { mkdirs() }
+                FileOutputStream(File(dir, "$name.png")).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
+        }
+    }
+
+    private fun testRepo(): PiRepository {
+        val db = PiDatabase.createInMemory(ApplicationProvider.getApplicationContext())
+        return PiRepository(db).also { runBlocking { it.ensureSeeded() } }
+    }
+
+    private val quests = listOf(
+        QuestProgress("win2", "2026-12-25", 2, 2, false),
+        QuestProgress("play3", "2026-12-25", 2, 3, false),
+        QuestProgress("sprint1500", "2026-12-25", 0, 1, false),
+    )
+    private val sessions = listOf(
+        GameSession("s1", "sprint", "bot_duel", 5, 1_000, 61_000, 2840, 2310, SessionResults.WIN, 1742, 1768, 42, 23, 25),
+        GameSession("s2", "kenken", "bot_duel", 4, 2_000, 182_000, 420, 300, SessionResults.WIN, 1710, 1742, 43, 1, 1),
+        GameSession("s3", "sprint", "bot_duel", 6, 3_000, 63_000, 1980, 2410, SessionResults.LOSS, 1768, 1740, 44, 16, 21),
+    )
+    @Composable private fun homeContent(listState: LazyListState? = null) =
+        HomeScreen("Aarav", 1742, RatingState("OVERALL", 1742, 40, true, 5),
+            340, 12, quests, sessions, 14, {}, {}, {}, onSeedhi = {}, onGame = {}, listState = listState)
+
+    @Test fun welcome() = shot("01-welcome") { WelcomeScreen({}, {}) }
+    @Test fun setup() = shot("02-setup") { SetupScreen({}, { _, _, _ -> }, { _, _, _ -> }) }
+    @Test fun home() = shot("03-home") { homeContent() }
+    @Test fun arena() = shot("04-arena") { homeContent(LazyListState(firstVisibleItemIndex = 1)) }
+    @Test fun botPicker() = shot("05-bot-picker") { SprintDetailScreen(1742, sessions, {}, {}) }
+    @Test fun sprint() = shot("06-sprint-game") {
+        GameScreen(5, false, 1742, 5, 40, PiSettings(), {}, {}, freezeClock = true)
+    }
+    @Test fun kenken() = shot("07-kenken-game") {
+        PuzzleGameScreen("kenken", 5, 1742, 40, PiSettings()) {}
+    }
+    @Test fun memory() = shot("08-memory-game") {
+        PuzzleGameScreen("mindsnap", 5, 1742, 40, PiSettings()) {}
+    }
+    @Test fun result() = shot("09-result") {
+        ResultScreen(BoutOutcome("shot", BotProfile.forTier(5), 2840, 2310, 23, 25, 1742, 1768,
+            27, 304, SessionResults.WIN, false, 5, emptyList(), 12,
+            samples = listOf(
+                PresetSample("ADDSUB", true, 700, 2500), PresetSample("MULT", true, 1100, 2500),
+                PresetSample("MULT", true, 2600, 2500), PresetSample("DIV", false, 1800, 2500),
+                PresetSample("ADDSUB", true, 5200, 2500),
+            ), fastestMs = 700), "Aarav", {}, {})
+    }
+    @Test fun seedhi() = shot("10-seedhi") {
+        SeedhiScreen(testRepo(), SeedhiProgress(level = 14, puzzleIdx = 3, combo = 6,
+            skipsDate = "", skipsUsed = 1, hintsUsed = 2), pies = 340, settings = PiSettings())
+    }
+    @Test fun drills() = shot("11-drills") { DrillsScreen(testRepo(), PiSettings()) {} }
+    @Test fun progress() = shot("12-progress") { ProgressScreen(1742, 4820, sessions) }
+    @Test fun streakQuests() = shot("13-streak-quests") {
+        homeContent(LazyListState(firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = 1020))
+    }
+    @Test fun profile() = shot("14-profile") {
+        ProfileScreen("Aarav", 1742, 340, 4820, 12, 1, sessions,
+            listOf(Badge("band:Amateur", 1), Badge("first-win", 2), Badge("streak-7", 3)),
+            PiSettings(), {}, {}, {})
+    }
+    @Test fun settings() = shot("15-settings") {
+        ProfileScreen("Aarav", 1742, 340, 4820, 12, 1, sessions,
+            listOf(Badge("band:Amateur", 1)), PiSettings(), {}, {}, {},
+            backupStatus = "Backup saved. Keep it somewhere safe.",
+            listState = LazyListState(firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = 2300))
+    }
+}
