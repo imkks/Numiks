@@ -1,0 +1,63 @@
+# Pi Dangal — manual-only Android CI.
+#
+# Runs ONLY when triggered by hand (Actions tab -> Android CI -> Run
+# workflow). No push/PR triggers, by design: builds are on-demand.
+#
+# This repo has no Gradle wrapper, so Gradle is pinned to 8.14.5 here
+# (matches the local toolchain; AGP 8.13.2 needs Gradle >= 8.13).
+# If a wrapper is added later, switch the gradle steps to ./gradlew and
+# drop the setup-gradle version pin.
+#
+# Note: this file must be added to GitHub by the developer; the automation
+# that prepared the release docs cannot push workflow files.
+
+name: Android CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Unit tests, lint, debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK 36
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0 platform-tools"
+
+      - name: Set up Gradle 8.14.5 (pinned; no wrapper in repo)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.5"
+
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+
+      - name: Run lint
+        run: gradle :app:lintDebug --stacktrace
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pidangal-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
