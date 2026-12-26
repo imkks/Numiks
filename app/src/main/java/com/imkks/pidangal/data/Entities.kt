@@ -24,6 +24,25 @@ object RatingScopes {
     const val MEMORY = "MEMORY"
     const val PUZZLE = "PUZZLE"
     const val STRATEGY = "STRATEGY"
+
+    val CATEGORIES: List<String> = listOf(MATH, PUZZLE, MEMORY, STRATEGY)
+
+    /** Category rating scope for an Arena [gameType]. */
+    fun forGame(gameType: String): String = when (gameType) {
+        "sprint", "ability", "timebank", "fastest" -> MATH
+        "sudoku", "kenken", "crossmath", "math_maze" -> PUZZLE
+        "mindsnap", "pinball_recall", "flash_anzan" -> MEMORY
+        "hex" -> STRATEGY
+        else -> OVERALL
+    }
+
+    fun label(scope: String): String = when (scope) {
+        MATH -> "Math"
+        PUZZLE -> "Puzzle"
+        MEMORY -> "Memory"
+        STRATEGY -> "Strategy"
+        else -> "Overall"
+    }
 }
 
 /** Values stored in [GameSession.result]. */

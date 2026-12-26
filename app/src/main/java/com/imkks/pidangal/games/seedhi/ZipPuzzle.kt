@@ -135,6 +135,19 @@ object ZipGenerator {
     fun defaultWaypoints(size: Int): Int = (size * size / 4).coerceIn(4, 12)
 
     /**
+     * Difficulty-scaled waypoint count: fewer waypoints at higher difficulty
+     * and in the second half of a club mean longer deduced segments between
+     * anchors (still keeping at least 4 waypoints).
+     */
+    fun waypointsFor(size: Int, difficulty: Int, secondHalf: Boolean = false): Int {
+        val d = difficulty.coerceIn(1, 5)
+        val base = defaultWaypoints(size)
+        val clubReduction = if (d >= 5) 3 else if (d >= 4) 1 else 0
+        val halfReduction = if (secondHalf) 1 else 0
+        return (base - clubReduction - halfReduction).coerceIn(4, size * size)
+    }
+
+    /**
      * Random Hamiltonian path via backbite moves from a boustrophedon
      * snake: pick an endpoint, connect it to a random non-predecessor
      * neighbour, and reverse the tail segment — the path stays Hamiltonian

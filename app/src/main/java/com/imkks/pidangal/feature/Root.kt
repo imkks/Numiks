@@ -1,5 +1,6 @@
 package com.imkks.pidangal.feature
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -36,8 +37,11 @@ import androidx.compose.ui.unit.sp
 import com.imkks.pidangal.data.*
 import com.imkks.pidangal.design.*
 import com.imkks.pidangal.domain.*
+import com.imkks.pidangal.games.blitz.AbilityPreset
 import com.imkks.pidangal.games.bots.BotProfile
 import com.imkks.pidangal.games.bots.BotSimulator
+import com.imkks.pidangal.games.drills.DrillInsights
+import com.imkks.pidangal.games.sprint.SprintScoring
 import com.imkks.pidangal.games.sprint.SprintSession
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -85,6 +89,9 @@ data class BoutOutcome(
     val rows: List<AnswerRow> = emptyList(),
     val samples: List<PresetSample> = emptyList(),
     val fastestMs: Long? = null,
+    val seed: Long = 0L,
+    val startedAt: Long = 0L,
+    val rated: Boolean = true,
 )
 
 @Composable
@@ -92,11 +99,17 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     val settings by prefs.settings.collectAsState(initial = PiSettings())
     val profile by repo.profile.collectAsState(initial = null)
     val ratingState by repo.overallRating.collectAsState(initial = null)
+    val allRatings by repo.ratings.collectAsState(initial = emptyList())
     val pies by repo.piesBalance.collectAsState(initial = 0)
     val xp by repo.xpTotal.collectAsState(initial = 0)
     val streakRows by repo.streakDays.collectAsState(initial = emptyList())
     val quests by repo.todayQuests.collectAsState(initial = emptyList())
     val sessions by repo.recentSessions.collectAsState(initial = emptyList())
+    val totalSessions by repo.sessionCount.collectAsState(initial = 0)
+    val totalWins by repo.totalWins.collectAsState(initial = 0)
+    val totalCorrect by repo.totalCorrect.collectAsState(initial = 0)
+    val totalAttempted by repo.totalAttempted.collectAsState(initial = 0)
+    val placementWins by repo.placementWins.collectAsState(initial = 0)
     val badges by repo.badges.collectAsState(initial = emptyList())
     val shields by repo.shields.collectAsState(initial = null)
     val seedhi by repo.seedhi.collectAsState(initial = null)
@@ -108,13 +121,36 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     LaunchedEffect(Unit) {
         repo.ensureSeeded()
         repo.ensureTodayQuests()
-        // Shield auto-apply: yesterday missed but the day before qualified.
+        // Auto-apply streak shields across up to MAX_SHIELDS consecutive missed days
+        // bridging back to the last covered (qualified or shielded) date.
         val rows = repo.streakDays.first()
-        val qualified = rows.filter { it.qualified }.map { it.date }.toSet()
-        val yesterday = LocalDate.now().minusDays(1)
-        if (yesterday.toString() !in qualified &&
-            yesterday.minusDays(1).toString() in qualified) {
-            repo.useShieldForDate(yesterday.toString())
+        val covered = rows.filter { it.qualified || it.shieldUsed }
+            .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }
+            .toMutableSet()
+        val today = LocalDate.now()
+        val heldShields = repo.shields.first()?.count ?: 0
+        if (today !in covered && today.minusDays(1) !in covered && heldShields > 0) {
+            val missing = mutableListOf<LocalDate>()
+            var probe = today.minusDays(1)
+            while (missing.size <= heldShields && probe !in covered) {
+                missing.add(probe)
+                probe = probe.minusDays(1)
+            }
+            // Bridge only if an active covered day sits directly before the gap.
+            if (probe in covered && missing.size <= heldShields) {
+                for (day in missing.asReversed()) {
+                    if (repo.useShieldForDate(day.toString())) covered.add(day)
+                }
+            }
+        }
+        // Reset shield-earn milestone tracking when the streak is actually broken.
+        val refreshedRows = repo.streakDays.first()
+        val qDates = refreshedRows.filter { it.qualified }
+            .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+        val sDates = refreshedRows.filter { it.shieldUsed }
+            .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+        if (Streak.currentStreak(qDates, today, sDates) == 0) {
+            repo.onStreakBroken()
         }
         loaded = true
     }
@@ -126,14 +162,39 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     }
 
     val rating = ratingState?.value ?: PiRepository.STARTING_RATING
+    val ratingsByScope = remember(allRatings) { allRatings.associateBy { it.scope } }
+    fun difficultyRatingFor(gameType: String): Int =
+        ratingsByScope[RatingScopes.forGame(gameType)]?.value ?: rating
     val qualifiedDates = streakRows.filter { it.qualified }.mapNotNull {
         runCatching { LocalDate.parse(it.date) }.getOrNull()
     }.toSet()
     val shieldDates = streakRows.filter { it.shieldUsed }.mapNotNull {
         runCatching { LocalDate.parse(it.date) }.getOrNull()
     }.toSet()
-    val streak = Streak.currentStreak(qualifiedDates, LocalDate.now(), shieldDates)
+    val coveredDates = qualifiedDates + shieldDates
+    val today = LocalDate.now()
+    val yesterday = today.minusDays(1)
+    val streak = Streak.currentStreak(qualifiedDates, today, shieldDates)
+    val streakAtRisk = Streak.isAtRisk(qualifiedDates, today, shieldDates)
+    val canRepairYesterday = yesterday !in coveredDates && yesterday.minusDays(1) in coveredDates
+    val repairedStreakPreview = if (canRepairYesterday) {
+        Streak.currentStreak(qualifiedDates, today, shieldDates + yesterday)
+    } else 0
     val name = profile?.name?.ifBlank { "Player" } ?: settings.playerName.ifBlank { "Player" }
+
+    // Weak Ability presets derived from recent arithmetic answers for Ability auto-mix weighting.
+    val weakAbilityPresets = remember(recentAnswers, rating) {
+        val abilityNames = AbilityPreset.entries.map { it.name }.toSet()
+        val samples = recentAnswers
+            .filter { it.ms > 0 && it.preset in abilityNames }
+            .map { PresetSample(it.preset, it.correct, it.ms, SprintScoring.parMsFor(rating)) }
+        if (samples.size < Analysis.MIN_SAMPLE_FOR_INSIGHT) emptySet()
+        else Analysis.presetStats(samples)
+            .filter { it.count >= Analysis.MIN_PRESET_SAMPLE && it.accuracy < DrillInsights.STRONG_ACCURACY }
+            .take(2)
+            .mapNotNull { stat -> AbilityPreset.entries.firstOrNull { it.name == stat.preset } }
+            .toSet()
+    }
 
     PiDangalTheme(reducedMotion = settings.reducedMotion) {
         ArenaBackground {
@@ -150,26 +211,37 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     onPlayPlacement = { playerName, goal, daily ->
                         scope.launch {
                             repo.completeOnboarding(playerName, goal, daily)
-                            screen = Screen.Game(placementTier(rating, sessions), placement = true)
+                            screen = Screen.Game(placementTierForWins(rating, placementWins), placement = true)
                         }
                     },
                     onSkipPlacement = { playerName, goal, daily ->
                         scope.launch {
                             repo.completeOnboarding(playerName, goal, daily)
+                            val cur = ratingState ?: RatingState(
+                                scope = RatingScopes.OVERALL,
+                                value = PiRepository.STARTING_RATING,
+                                gamesPlayed = 0,
+                                placementDone = true,
+                                placementGames = 0,
+                            )
+                            repo.saveRating(cur.copy(placementDone = true))
                             screen = Screen.Main()
                         }
                     },
                 )
-                is Screen.Main -> MainShell(repo = repo, seedhiProgress = seedhi,
+                is Screen.Main -> MainShell(
+                    repo = repo, seedhiProgress = seedhi,
                     tab = s.tab,
                     onTab = { screen = Screen.Main(it) },
-                    name = name, rating = rating, ratingState = ratingState,
-                    pies = pies, xp = xp, streak = streak, quests = quests,
-                    sessions = sessions, badges = badges, shields = shields?.count ?: 0,
+                    name = name, rating = rating, ratingState = ratingState, ratings = allRatings,
+                    pies = pies, xp = xp, streak = streak, streakAtRisk = streakAtRisk, quests = quests,
+                    sessions = sessions, totalSessions = totalSessions, totalWins = totalWins,
+                    totalCorrect = totalCorrect, totalAttempted = totalAttempted,
+                    badges = badges, shields = shields?.count ?: 0,
                     seedhiLevel = seedhi?.level ?: 1, settings = settings, recentAnswers = recentAnswers,
                     onSprint = { screen = Screen.GameDetail("sprint") },
                     onGame = { g -> screen = Screen.GameDetail(g) },
-                    onPlacement = { screen = Screen.Game(placementTier(rating, sessions), placement = true) },
+                    onPlacement = { screen = Screen.Game(placementTierForWins(rating, placementWins), placement = true) },
                     onClaimQuest = { qid -> scope.launch { repo.claimQuest(DateKeys.today(), qid) } },
                     onToggleSound = { scope.launch { prefs.setSoundOn(it) } },
                     onToggleHaptics = { scope.launch { prefs.setHapticsOn(it) } },
@@ -178,25 +250,45 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                         scope.launch {
                             val held = shields?.count ?: 0
                             if (held < 2 && repo.spendPies(
-                                    "shield:buy:${System.currentTimeMillis()}", 150, "shield_buy", null)) {
+                                    "shield:buy:${System.currentTimeMillis()}", 150, "shield_buy", null,
+                                )
+                            ) {
                                 repo.setShields(held + 1)
                             }
                         }
                     },
+                    canRepairStreak = canRepairYesterday,
+                    repairedStreakPreview = repairedStreakPreview,
+                    onRepairStreak = {
+                        scope.launch {
+                            repo.repairStreakWithPies(yesterday.toString())
+                        }
+                    },
                 )
-                is Screen.GameDetail -> GameDetailScreen(
-                    game = s.game, rating = rating, sessions = sessions,
-                    onBack = { screen = Screen.Main() },
-                    onStart = { tier -> screen = Screen.Game(tier, game = s.game) },
-                )
+                is Screen.GameDetail -> {
+                    val gameCount by repo.countByGame(s.game).collectAsState(initial = 0)
+                    val gameWins by repo.winsByGame(s.game).collectAsState(initial = 0)
+                    val gameBestScore by repo.bestScore(s.game).collectAsState(initial = null)
+                    val gameBestCorrect by repo.bestCorrect(s.game).collectAsState(initial = null)
+                    GameDetailScreen(
+                        game = s.game, rating = rating, sessions = sessions,
+                        onBack = { screen = Screen.Main() },
+                        onStart = { tier -> screen = Screen.Game(tier, game = s.game) },
+                        gameCount = gameCount, gameWins = gameWins,
+                        gameBestScore = gameBestScore, gameBestCorrect = gameBestCorrect,
+                    )
+                }
                 is Screen.Game -> if (s.game in PUZZLE_GAMES) PuzzleGameScreen(
                     game = s.game, tier = s.tier, rating = rating, gamesPlayed = ratingState?.gamesPlayed ?: 0,
                     settings = settings,
                     onFinish = { outcome -> scope.launch { screen = Screen.Result(recordBout(repo, outcome, ratingState)) } },
+                    difficultyRating = difficultyRatingFor(s.game),
                 ) else if (s.game != "sprint") BlitzGameScreen(
                     game = s.game, tier = s.tier, rating = rating, gamesPlayed = ratingState?.gamesPlayed ?: 0,
                     settings = settings,
+                    weakPresets = if (s.game == "ability") weakAbilityPresets else emptySet(),
                     onFinish = { outcome -> scope.launch { screen = Screen.Result(recordBout(repo, outcome, ratingState)) } },
+                    difficultyRating = difficultyRatingFor(s.game),
                 ) else GameScreen(
                     tier = s.tier, placement = s.placement, rating = rating,
                     placementGames = ratingState?.placementGames ?: 0,
@@ -209,10 +301,20 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                         }
                     },
                     onQuitToHome = { screen = Screen.Main() },
+                    difficultyRating = difficultyRatingFor(s.game),
                 )
                 is Screen.Result -> ResultScreen(
                     bout = s.bout, name = name,
-                    onRematch = { screen = Screen.Game(s.bout.bot.tier, placement = s.bout.placement && s.bout.placementGamesAfter < 5, game = s.bout.gameType) },
+                    onRematch = {
+                        val continuingPlacement = s.bout.placement && s.bout.placementGamesAfter < Rating.PLACEMENT_GAMES
+                        val nextTier = if (continuingPlacement) {
+                            val updatedWins = placementWins
+                            placementTierForWins(s.bout.ratingAfter, updatedWins)
+                        } else {
+                            s.bout.bot.tier
+                        }
+                        screen = Screen.Game(nextTier, placement = continuingPlacement, game = s.bout.gameType)
+                    },
                     onHome = { screen = Screen.Main() },
                 )
             }
@@ -223,63 +325,113 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
 /** Placement escalates: each placement win raises the next bot tier. */
 internal fun placementTier(rating: Int, sessions: List<GameSession>): Int {
     val wins = sessions.count { it.mode == "placement" && it.result == SessionResults.WIN }
-    return (Rating.recommendedBotTier(rating) + wins).coerceIn(1, 8)
+    return placementTierForWins(rating, wins)
 }
+
+internal fun placementTierForWins(rating: Int, placementWins: Int): Int =
+    (Rating.recommendedBotTier(rating) + placementWins.coerceAtLeast(0)).coerceIn(1, 8)
 
 private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: RatingState?): BoutOutcome {
     val today = DateKeys.today()
+    val now = System.currentTimeMillis()
     val session = GameSession(
         id = o.sessionId, gameType = o.gameType,
-        mode = if (o.placement) "placement" else "bot_duel",
-        botTier = o.bot.tier, startedAt = System.currentTimeMillis() - 60_000,
-        endedAt = System.currentTimeMillis(), score = o.score, botScore = o.botScore,
+        mode = if (o.placement) "placement" else if (!o.rated && o.gameType == "flash_anzan") "practice" else "bot_duel",
+        botTier = o.bot.tier,
+        startedAt = if (o.startedAt > 0L) o.startedAt else now - 60_000L,
+        endedAt = now, score = o.score, botScore = o.botScore,
         result = o.result, ratingBefore = o.ratingBefore, ratingAfter = o.ratingAfter,
-        seed = o.sessionId.hashCode().toLong(), correctCount = o.correct, totalCount = o.attempted,
+        seed = if (o.seed != 0L) o.seed else o.sessionId.hashCode().toLong(),
+        correctCount = o.correct, totalCount = o.attempted,
     )
     val answers = if (o.rows.isNotEmpty()) o.rows else o.answers.mapIndexed { i, a ->
-        AnswerRow(sessionId = o.sessionId, idx = i, preset = a.question.preset.name,
+        AnswerRow(
+            sessionId = o.sessionId, idx = i, preset = a.question.preset.name,
             questionText = a.question.text, correctAnswer = a.question.answer.toString(),
-            givenAnswer = a.givenAnswer?.toString(), correct = a.correct, ms = a.solveMs, points = a.points)
+            givenAnswer = a.givenAnswer?.toString(), correct = a.correct, ms = a.solveMs, points = a.points,
+        )
     }
-    val placementGamesAfter = if (o.placement) ((before?.placementGames ?: 0) + 1).coerceAtMost(5)
-        else (before?.placementGames ?: 0)
+    val placementGamesBefore = before?.placementGames ?: 0
+    val placementGamesAfter = if (o.placement && o.rated) {
+        (placementGamesBefore + 1).coerceAtMost(Rating.PLACEMENT_GAMES)
+    } else {
+        placementGamesBefore
+    }
+    val gamesPlayedAfter = (before?.gamesPlayed ?: 0) + if (o.rated) 1 else 0
     val newRating = RatingState(
-        scope = RatingScopes.OVERALL, value = o.ratingAfter,
-        gamesPlayed = (before?.gamesPlayed ?: 0) + 1,
-        placementDone = (before?.placementDone ?: false) || placementGamesAfter >= 5,
+        scope = RatingScopes.OVERALL,
+        value = if (o.rated) o.ratingAfter else (before?.value ?: o.ratingBefore),
+        gamesPlayed = gamesPlayedAfter,
+        placementDone = (before?.placementDone ?: false) || placementGamesAfter >= Rating.PLACEMENT_GAMES,
         placementGames = placementGamesAfter,
     )
+    val catScope = RatingScopes.forGame(o.gameType)
+    val categoryRating = if (o.rated && catScope != RatingScopes.OVERALL) {
+        val catBefore = repo.getRating(catScope) ?: RatingState(
+            scope = catScope,
+            value = PiRepository.STARTING_RATING,
+            gamesPlayed = 0,
+            placementDone = true,
+            placementGames = 0,
+        )
+        val fraction = when (o.result) {
+            SessionResults.WIN -> 1.0
+            SessionResults.DRAW -> 0.5
+            else -> 0.0
+        }
+        catBefore.copy(
+            value = Rating.newRating(catBefore.value, o.bot.rating, catBefore.gamesPlayed, fraction),
+            gamesPlayed = catBefore.gamesPlayed + 1,
+            placementDone = true,
+        )
+    } else null
     val piesAwards = mutableListOf<LedgerAward>()
-    if (o.result == SessionResults.WIN) {
+    if (o.rated && o.result == SessionResults.WIN) {
         piesAwards += LedgerAward(Economy.sessionWinKey(o.sessionId), Economy.winPies(o.bot.tier), "win", o.sessionId)
     }
     val bandBefore = Rating.bandFor(o.ratingBefore).name
     val bandAfter = Rating.bandFor(o.ratingAfter).name
-    if (bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) {
+    if (o.rated && bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) {
         piesAwards += LedgerAward(Economy.tierUpKey(bandAfter), Economy.TIER_UP_PIES, "tier_up", bandAfter)
     }
-    if (o.placement && placementGamesAfter >= 5) {
+    if (o.placement && o.rated && placementGamesAfter >= Rating.PLACEMENT_GAMES) {
         piesAwards += LedgerAward(Economy.placementKey(), Economy.PLACEMENT_COMPLETE_PIES, "placement", null)
     }
     val xpAward = if (o.xpEarned > 0) LedgerAward("session:${o.sessionId}:xp", o.xpEarned, "bout", o.sessionId) else null
-    val recorded = repo.recordSession(session, answers, piesAwards, xpAward, newRating, today)
+    val qualifyDate = if (o.rated) today else null
+    val recorded = repo.recordSession(session, answers, piesAwards, xpAward, newRating, qualifyDate, categoryRating)
     if (recorded) {
-        repo.ensureTodayQuests()
-        repo.applySessionToQuests(today, o.result == SessionResults.WIN, o.gameType == "sprint" && o.score >= DailyQuests.SPRINT_QUEST_SCORE)
-        if (bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) repo.awardBadge("band:$bandAfter")
-        // Streak milestone pies (once per milestone day count, keyed).
-        val rows = repo.streakDays.first()
-        val qualified = rows.filter { it.qualified }.mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
-        val streakNow = Streak.currentStreak(qualified, LocalDate.now(), emptySet())
-        if (Streak.isMilestone(streakNow)) {
-            repo.awardPies("streak:milestone:$streakNow", Streak.milestonePies(streakNow), "streak_milestone", streakNow.toString())
+        if (o.rated) {
+            repo.ensureTodayQuests()
+            repo.applySessionToQuests(
+                today,
+                o.result == SessionResults.WIN,
+                o.gameType == "sprint" && o.score >= DailyQuests.SPRINT_QUEST_SCORE,
+            )
+            if (bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) repo.awardBadge("band:$bandAfter")
+            // Streak milestone pies (once per milestone day count, keyed) including shielded days!
+            val rows = repo.streakDays.first()
+            val qualified = rows.filter { it.qualified }
+                .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+            val shieldDates = rows.filter { it.shieldUsed }
+                .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+            val streakNow = Streak.currentStreak(qualified, LocalDate.now(), shieldDates)
+            if (Streak.isMilestone(streakNow)) {
+                repo.awardPies(
+                    "streak:milestone:$streakNow",
+                    Streak.milestonePies(streakNow),
+                    "streak_milestone",
+                    streakNow.toString(),
+                )
+            }
+            repo.earnShieldIfDue(streakNow)
+            if (o.result == SessionResults.WIN) repo.awardBadge("first-win")
+            if (streakNow >= 7) repo.awardBadge("streak-7")
+            if (streakNow >= 30) repo.awardBadge("streak-30")
+            if (o.bot.tier >= 7 && o.result == SessionResults.WIN) repo.awardBadge("giant-slayer")
+            return o.copy(placementGamesAfter = placementGamesAfter, streakDays = streakNow)
         }
-        repo.earnShieldIfDue(streakNow)
-        if (o.result == SessionResults.WIN) repo.awardBadge("first-win")
-        if (streakNow >= 7) repo.awardBadge("streak-7")
-        if (streakNow >= 30) repo.awardBadge("streak-30")
-        if (o.bot.tier >= 7 && o.result == SessionResults.WIN) repo.awardBadge("giant-slayer")
-        return o.copy(placementGamesAfter = placementGamesAfter, streakDays = streakNow)
+        return o.copy(placementGamesAfter = placementGamesAfter)
     }
     return o.copy(placementGamesAfter = placementGamesAfter)
 }
@@ -349,6 +501,7 @@ internal fun SetupScreen(
     onPlayPlacement: (String, String, Int) -> Unit,
     onSkipPlacement: (String, String, Int) -> Unit,
 ) {
+    BackHandler(onBack = onBack)
     var name by remember { mutableStateOf("") }
     var goal by remember { mutableStateOf("memory") }
     var daily by remember { mutableIntStateOf(10) }
@@ -471,6 +624,15 @@ internal fun MainShell(
     onSprint: () -> Unit, onPlacement: () -> Unit, onClaimQuest: (String) -> Unit, onGame: (String) -> Unit = {},
     onToggleSound: (Boolean) -> Unit, onToggleHaptics: (Boolean) -> Unit, onToggleMotion: (Boolean) -> Unit,
     onBuyShield: () -> Unit = {},
+    streakAtRisk: Boolean? = null,
+    totalSessions: Int = sessions.size,
+    totalWins: Int = sessions.count { it.result == SessionResults.WIN },
+    totalCorrect: Int = sessions.sumOf { it.correctCount },
+    totalAttempted: Int = sessions.sumOf { it.totalCount },
+    ratings: List<RatingState> = emptyList(),
+    canRepairStreak: Boolean = false,
+    repairedStreakPreview: Int = 0,
+    onRepairStreak: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val shellScope = rememberCoroutineScope()
@@ -520,15 +682,31 @@ internal fun MainShell(
     ) { padding ->
         Box(Modifier.padding(padding)) {
             when (tab) {
-                Tab.PLAY -> HomeScreen(name, rating, ratingState, pies, streak, quests, sessions, seedhiLevel,
-                    onSprint, onPlacement, onClaimQuest, onSeedhi = { onTab(Tab.SEEDHI) }, onGame = onGame)
+                Tab.PLAY -> HomeScreen(
+                    name, rating, ratingState, pies, streak, quests, sessions, seedhiLevel,
+                    onSprint, onPlacement, onClaimQuest, onSeedhi = { onTab(Tab.SEEDHI) }, onGame = onGame,
+                    streakAtRisk = streakAtRisk,
+                    canRepairStreak = canRepairStreak,
+                    repairedStreakPreview = repairedStreakPreview,
+                    onRepairStreak = onRepairStreak,
+                )
                 Tab.SEEDHI -> SeedhiScreen(repo, seedhiProgress, pies, settings)
-                Tab.PROGRESS -> ProgressScreen(rating, xp, sessions, recentAnswers)
-                Tab.PROFILE -> ProfileScreen(name, rating, pies, xp, streak, shields, sessions, badges, settings,
+                Tab.PROGRESS -> ProgressScreen(
+                    rating, xp, sessions, recentAnswers,
+                    totalSessions = totalSessions, totalWins = totalWins,
+                    totalCorrect = totalCorrect, totalAttempted = totalAttempted,
+                    ratings = ratings,
+                )
+                Tab.PROFILE -> ProfileScreen(
+                    name, rating, pies, xp, streak, shields, sessions, badges, settings,
                     onToggleSound, onToggleHaptics, onToggleMotion, onBuyShield = onBuyShield,
                     backupStatus = backupStatus,
                     onExportBackup = { exportLauncher.launch("pidangal-backup.json") },
-                    onImportBackup = { importLauncher.launch(arrayOf("application/json", "text/plain")) })
+                    onImportBackup = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
+                    totalSessions = totalSessions,
+                    canRepairStreak = canRepairStreak,
+                    onRepairStreak = onRepairStreak,
+                )
             }
         }
     }
@@ -540,11 +718,16 @@ internal fun HomeScreen(
     quests: List<QuestProgress>, sessions: List<GameSession>, seedhiLevel: Int,
     onSprint: () -> Unit, onPlacement: () -> Unit, onClaimQuest: (String) -> Unit, onGame: (String) -> Unit = {}, onSeedhi: () -> Unit,
     listState: LazyListState? = null,
+    streakAtRisk: Boolean? = null,
+    canRepairStreak: Boolean = false,
+    repairedStreakPreview: Int = 0,
+    onRepairStreak: () -> Unit = {},
 ) {
     val bot = BotProfile.forTier(Rating.recommendedBotTier(rating))
     val greeting = when (LocalTime.now().hour) { in 5..11 -> "Morning"; in 12..16 -> "Afternoon"; else -> "Evening" }
-    val placementLeft = 5 - (ratingState?.placementGames ?: 0)
-    val placementPending = ratingState != null && !ratingState.placementDone && placementLeft in 1..5 && sessions.isNotEmpty()
+    val placementLeft = Rating.PLACEMENT_GAMES - (ratingState?.placementGames ?: 0)
+    val placementPending = ratingState != null && !ratingState.placementDone && placementLeft in 1..Rating.PLACEMENT_GAMES &&
+        (ratingState.placementGames > 0 || sessions.isEmpty())
     LazyColumn(state = listState ?: rememberLazyListState(),
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -566,10 +749,39 @@ internal fun HomeScreen(
                 item { RatingChip(rating = rating, label = Rating.bandFor(rating).name) }
             }
             Spacer(Modifier.height(20.dp))
-            val playedToday = sessions.any {
-                java.time.Instant.ofEpochMilli(it.endedAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate() == LocalDate.now()
+            if (canRepairStreak) {
+                val repairCost = Economy.STREAK_REPAIR_COST_PIES
+                val canAfford = pies >= repairCost
+                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Gold) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Gold)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Missed yesterday?", fontWeight = FontWeight.Bold,
+                                fontSize = 19.sp, color = MidnightArena.Text)
+                            Text(
+                                if (repairedStreakPreview > 1)
+                                    "Repair yesterday to restore your $repairedStreakPreview-day streak."
+                                else
+                                    "Repair yesterday to keep your streak alive.",
+                                color = MidnightArena.Muted, fontSize = 13.sp,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    PrimaryCta(
+                        text = if (canAfford) "Repair streak · $repairCost Pies" else "Need $repairCost Pies to repair",
+                        onClick = onRepairStreak,
+                        enabled = canAfford,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
             }
-            if (streak > 0 && !playedToday && LocalTime.now().hour >= 17) {
+            val atRisk = streakAtRisk ?: (streak > 0 && !sessions.any {
+                java.time.Instant.ofEpochMilli(it.endedAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate() == LocalDate.now()
+            })
+            if (streak > 0 && atRisk && LocalTime.now().hour >= 17) {
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Rose) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Rose)
@@ -629,20 +841,26 @@ internal fun HomeScreen(
             }
             Spacer(Modifier.height(16.dp))
             // Daily quest
-            val done = quests.count { it.progress >= it.target }
+            val hasSeedhiQuest = quests.any { it.questId == DailyQuests.SEEDHI_3.id }
+            val visibleQuests = if (hasSeedhiQuest) {
+                quests.filter { it.questId != DailyQuests.SPRINT_1500.id || it.progress > 0 || it.claimed }
+            } else {
+                quests
+            }
+            val done = visibleQuests.count { it.progress >= it.target }
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Daily quest", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = MidnightArena.Text)
                     Spacer(Modifier.weight(1f))
-                    Text("$done of ${quests.size.coerceAtLeast(3)}", color = MidnightArena.Muted)
+                    Text("$done of ${visibleQuests.size.coerceAtLeast(3)}", color = MidnightArena.Muted)
                     Spacer(Modifier.width(10.dp))
-                    QuestRing(progress = if (quests.isEmpty()) 0f else done.toFloat() / quests.size)
+                    QuestRing(progress = if (visibleQuests.isEmpty()) 0f else done.toFloat() / visibleQuests.size)
                 }
                 Spacer(Modifier.height(12.dp))
-                if (quests.isEmpty()) {
+                if (visibleQuests.isEmpty()) {
                     Text("Quests load with your first bout today.", color = MidnightArena.Muted)
                 }
-                quests.forEach { q ->
+                visibleQuests.forEach { q ->
                     val def = DailyQuests.byId(q.questId)
                     val complete = q.progress >= q.target
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
@@ -726,11 +944,17 @@ private val ARENA_GAMES = listOf(
 )
 
 @Composable
-internal fun ProgressScreen(rating: Int, xp: Int, sessions: List<GameSession>, recentAnswers: List<AnswerRow> = emptyList()) {
-    val wins = sessions.count { it.result == SessionResults.WIN }
-    val correct = sessions.sumOf { it.correctCount }
-    val attempted = sessions.sumOf { it.totalCount }
-    val accuracy = if (attempted == 0) null else (100.0 * correct / attempted)
+internal fun ProgressScreen(
+    rating: Int, xp: Int, sessions: List<GameSession>, recentAnswers: List<AnswerRow> = emptyList(),
+    totalSessions: Int = sessions.size,
+    totalWins: Int = sessions.count { it.result == SessionResults.WIN },
+    totalCorrect: Int = sessions.sumOf { it.correctCount },
+    totalAttempted: Int = sessions.sumOf { it.totalCount },
+    ratings: List<RatingState> = emptyList(),
+) {
+    val accuracy = if (totalAttempted == 0) null else (100.0 * totalCorrect / totalAttempted)
+    val categoryMap = remember(ratings) { ratings.associateBy { it.scope } }
+    val hasCategories = RatingScopes.CATEGORIES.any { it in categoryMap }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
@@ -764,11 +988,62 @@ internal fun ProgressScreen(rating: Int, xp: Int, sessions: List<GameSession>, r
             }
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatCard("Bouts", sessions.size.toString(), Modifier.weight(1f))
-                StatCard("Wins", wins.toString(), Modifier.weight(1f))
+                StatCard("Bouts", totalSessions.toString(), Modifier.weight(1f))
+                StatCard("Wins", totalWins.toString(), Modifier.weight(1f))
                 StatCard("Accuracy", accuracy?.let { "%.0f%%".format(it) } ?: "—", Modifier.weight(1f))
             }
             Spacer(Modifier.height(14.dp))
+            if (hasCategories) {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    SectionLabel("Category ratings", color = MidnightArena.Lime)
+                    Spacer(Modifier.height(12.dp))
+                    RatingScopes.CATEGORIES.chunked(2).forEachIndexed { rowIdx, pair ->
+                        if (rowIdx > 0) Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { scopeKey ->
+                                val st = categoryMap[scopeKey]
+                                val v = st?.value ?: PiRepository.STARTING_RATING
+                                val played = st?.gamesPlayed ?: 0
+                                val accent = when (scopeKey) {
+                                    RatingScopes.MATH -> MidnightArena.Lime
+                                    RatingScopes.PUZZLE -> Color(0xFFF59E0B)
+                                    RatingScopes.MEMORY -> MidnightArena.Cyan
+                                    else -> MidnightArena.Rose
+                                }
+                                Column(
+                                    Modifier.weight(1f)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(MidnightArena.Elevated.copy(alpha = 0.7f))
+                                        .border(1.dp, MidnightArena.Border, RoundedCornerShape(18.dp))
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                ) {
+                                    Text(
+                                        RatingScopes.label(scopeKey).uppercase(),
+                                        color = accent,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.2.sp,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        "%,d".format(v),
+                                        fontFamily = BarlowCondensed,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 30.sp,
+                                        color = MidnightArena.Text,
+                                    )
+                                    Text(
+                                        if (played == 0) "Unplayed" else "${Rating.bandFor(v).name} · $played",
+                                        color = MidnightArena.Muted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+            }
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Star, null, tint = MidnightArena.Lime)
@@ -787,12 +1062,15 @@ internal fun ProgressScreen(rating: Int, xp: Int, sessions: List<GameSession>, r
             GlassCard(Modifier.fillMaxWidth()) {
                 SectionLabel("Insights", color = MidnightArena.Cyan)
                 Spacer(Modifier.height(8.dp))
-                val samples = recentAnswers.filter { it.ms > 0 }.map {
-                    PresetSample(it.preset, it.correct, it.ms, 2500L)
-                }
-                val weakest = Analysis.presetStats(samples).firstOrNull { it.count >= 8 }
-                if (samples.size < 30) {
-                    Text("Play a few more bouts — insights unlock at 30 answers (${samples.size}/30). No guesses before that.",
+                val puzzlePresetKeys = PUZZLE_GAMES.map { it.uppercase() }.toSet()
+                val parMs = SprintScoring.parMsFor(rating)
+                val samples = recentAnswers
+                    .filter { it.ms > 0 && it.preset !in puzzlePresetKeys }
+                    .map { PresetSample(it.preset, it.correct, it.ms, parMs) }
+                val weakest = Analysis.presetStats(samples)
+                    .firstOrNull { it.count >= Analysis.MIN_PRESET_SAMPLE && it.accuracy < DrillInsights.STRONG_ACCURACY }
+                if (samples.size < Analysis.MIN_SAMPLE_FOR_INSIGHT) {
+                    Text("Play a few more bouts — insights unlock at ${Analysis.MIN_SAMPLE_FOR_INSIGHT} answers (${samples.size}/${Analysis.MIN_SAMPLE_FOR_INSIGHT}). No guesses before that.",
                         color = MidnightArena.Muted, lineHeight = 21.sp)
                 } else if (weakest != null) {
                     Text("Weakest area: ${weakest.preset}", fontWeight = FontWeight.Bold,
@@ -801,7 +1079,7 @@ internal fun ProgressScreen(rating: Int, xp: Int, sessions: List<GameSession>, r
                         "Akhada Drills and Ability presets target exactly this.",
                         color = MidnightArena.Muted, lineHeight = 21.sp)
                 } else {
-                    Text("No weak preset stands out yet — keep the streak going.",
+                    Text("Strong across every sampled preset (≥92%) — keep climbing!",
                         color = MidnightArena.Muted, lineHeight = 21.sp)
                 }
             }
@@ -856,6 +1134,9 @@ internal fun ProfileScreen(
     onExportBackup: () -> Unit = {},
     onImportBackup: () -> Unit = {},
     listState: LazyListState? = null,
+    totalSessions: Int = sessions.size,
+    canRepairStreak: Boolean = false,
+    onRepairStreak: () -> Unit = {},
 ) {
     LazyColumn(state = listState ?: rememberLazyListState(),
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
@@ -913,6 +1194,29 @@ internal fun ProfileScreen(
                     }
                 }
             }
+            if (canRepairStreak) {
+                Spacer(Modifier.height(14.dp))
+                val repairCost = Economy.STREAK_REPAIR_COST_PIES
+                val canAfford = pies >= repairCost
+                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Gold.copy(alpha = 0.6f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Gold)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Repair yesterday's streak", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
+                            Text("Missed yesterday with no shield? Restore it once for $repairCost Pies.",
+                                color = MidnightArena.Muted, fontSize = 13.sp, lineHeight = 18.sp)
+                        }
+                        TextButton(onClick = onRepairStreak, enabled = canAfford) {
+                            Text(
+                                "Repair · $repairCost",
+                                color = if (canAfford) MidnightArena.Gold else MidnightArena.Faint,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(20.dp))
             SectionLabel("Settings")
             Spacer(Modifier.height(10.dp))
@@ -957,7 +1261,7 @@ internal fun ProfileScreen(
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("Fully offline", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("No account, no internet permission, no ads. ${sessions.size} bouts stored only on this phone.",
+                        Text("No account, no internet permission, no ads. $totalSessions bouts stored only on this phone.",
                             color = MidnightArena.Muted, fontSize = 13.sp, lineHeight = 18.sp)
                     }
                 }
@@ -988,14 +1292,33 @@ internal fun SprintDetailScreen(rating: Int, sessions: List<GameSession>, onBack
     GameDetailScreen("sprint", rating, sessions, onBack, onStart)
 
 @Composable
-internal fun GameDetailScreen(game: String, rating: Int, sessions: List<GameSession>, onBack: () -> Unit, onStart: (Int) -> Unit) {
+internal fun GameDetailScreen(
+    game: String, rating: Int, sessions: List<GameSession>, onBack: () -> Unit, onStart: (Int) -> Unit,
+    gameCount: Int? = null,
+    gameWins: Int? = null,
+    gameBestScore: Int? = null,
+    gameBestCorrect: Int? = null,
+) {
+    BackHandler(onBack = onBack)
     var tier by remember { mutableIntStateOf(Rating.recommendedBotTier(rating)) }
     val bot = BotProfile.forTier(tier)
-    val sprintSessions = sessions.filter { it.gameType == game }
+    val fallbackSessions = sessions.filter { it.gameType == game }
+    val count = gameCount ?: fallbackSessions.size
+    val wins = gameWins ?: fallbackSessions.count { it.result == SessionResults.WIN }
     val meta = GAME_META[game] ?: GAME_META.getValue("sprint")
-    val best = sprintSessions.maxOfOrNull { it.correctCount }
-    val winRate = if (sprintSessions.isEmpty()) null
-        else (100.0 * sprintSessions.count { it.result == SessionResults.WIN } / sprintSessions.size)
+    val bestValue = if (meta.usesScoreAsBest) {
+        gameBestScore ?: fallbackSessions.maxOfOrNull { it.score }
+    } else {
+        gameBestCorrect ?: fallbackSessions.maxOfOrNull { it.correctCount }
+    }
+    val bestSub = if (meta.usesScoreAsBest) "Best score" else "Solved"
+    val winRate = if (count == 0) null else (100.0 * wins / count)
+    val categoryTint = when (meta.category) {
+        "PUZZLE" -> Color(0xFFF59E0B)
+        "MEMORY", "PRACTICE" -> MidnightArena.Cyan
+        "STRATEGY" -> MidnightArena.Rose
+        else -> MidnightArena.Lime
+    }
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
@@ -1004,7 +1327,7 @@ internal fun GameDetailScreen(game: String, rating: Int, sessions: List<GameSess
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
                 Text(meta.name, fontWeight = FontWeight.Bold, fontSize = 24.sp, color = MidnightArena.Text)
                 Spacer(Modifier.weight(1f))
-                StatChip("BLITZ", icon = Icons.Filled.Bolt, tint = MidnightArena.Lime)
+                StatChip(meta.category, icon = Icons.Filled.Bolt, tint = categoryTint)
             }
             Text(meta.hero, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 92.sp,
                 color = MidnightArena.Text, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
@@ -1023,12 +1346,12 @@ internal fun GameDetailScreen(game: String, rating: Int, sessions: List<GameSess
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     DetailStat("RATING", "%,d".format(rating), Rating.bandFor(rating).name)
-                    DetailStat("BEST", best?.toString() ?: "—", "Solved")
+                    DetailStat("BEST", bestValue?.let { "%,d".format(it) } ?: "—", bestSub)
                     DetailStat("WIN RATE", winRate?.let { "%.0f%%".format(it) } ?: "—", "vs bots")
                 }
             }
             Spacer(Modifier.height(22.dp))
-            Row { SectionLabel("Dangal Bot"); Spacer(Modifier.weight(1f))
+            Row { SectionLabel(if (meta.rated) "Dangal Bot" else "Difficulty / Bot Pace"); Spacer(Modifier.weight(1f))
                 Text("8 tiers", color = MidnightArena.Muted, fontSize = 13.sp) }
             Spacer(Modifier.height(12.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1067,11 +1390,15 @@ internal fun GameDetailScreen(game: String, rating: Int, sessions: List<GameSess
                 StrengthBar("Accuracy", bot.accuracy.toFloat())
                 StrengthBar("Memory", bot.memoryRecall.toFloat())
                 Spacer(Modifier.height(8.dp))
-                Text("Win pays ${Economy.winPies(bot.tier)} Pies · median solve ${"%.1f".format(bot.medianSolveMs / 1000.0)}s · accuracy ${(bot.accuracy * 100).toInt()}%",
-                    color = MidnightArena.Faint, fontSize = 12.sp)
+                val footerText = if (!meta.rated) {
+                    "Unrated practice · Level ${memoryLevelForTier(bot.tier)} flash speed · XP only"
+                } else {
+                    "Win pays ${Economy.winPies(bot.tier)} Pies · median solve ${"%.1f".format(bot.medianSolveMs / 1000.0)}s · accuracy ${(bot.accuracy * 100).toInt()}%"
+                }
+                Text(footerText, color = MidnightArena.Faint, fontSize = 12.sp)
             }
             Spacer(Modifier.height(22.dp))
-            PrimaryCta("Start duel", onClick = { onStart(tier) }, modifier = Modifier.fillMaxWidth())
+            PrimaryCta(if (meta.rated) "Start duel" else "Start practice", onClick = { onStart(tier) }, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -1102,11 +1429,13 @@ private fun StrengthBar(label: String, fraction: Float) {
 internal fun GameScreen(
     tier: Int, placement: Boolean, rating: Int, placementGames: Int, gamesPlayed: Int,
     settings: PiSettings, onFinish: (BoutOutcome) -> Unit, onQuitToHome: () -> Unit, freezeClock: Boolean = false,
+    difficultyRating: Int = rating,
 ) {
     val bot = BotProfile.forTier(tier)
     val seed = remember { System.nanoTime() }
+    val startedAt = remember { System.currentTimeMillis() }
     val sessionId = remember { UUID.randomUUID().toString() }
-    val session = remember { SprintSession(rating = rating, seed = seed) }
+    val session = remember { SprintSession(rating = if (placement) rating else difficultyRating, seed = seed) }
     val botEvents = remember { BotSimulator(seed xor 0x5DEECE66DL, bot).schedule(60_000, session.parMs) }
     var elapsed by remember { mutableLongStateOf(0L) }
     var paused by remember { mutableStateOf(false) }
@@ -1119,6 +1448,11 @@ internal fun GameScreen(
     var finished by remember { mutableStateOf(false) }
     val sfx = rememberSfxPlayer(enabled = settings.soundOn)
     val haptics = rememberArenaHaptics(enabled = settings.hapticsOn)
+
+    BackHandler(enabled = !finished) {
+        if (showQuit) showQuit = false
+        else paused = !paused
+    }
 
     fun finish(resigned: Boolean) {
         if (finished) return
@@ -1134,7 +1468,7 @@ internal fun GameScreen(
         val rated = !resigned || elapsed >= 30_000
         val fraction = when (result) { SessionResults.WIN -> 1.0; SessionResults.DRAW -> 0.5; else -> 0.0 }
         val ratingAfter = if (rated) Rating.newRating(rating, bot.rating, gamesPlayed, fraction) else rating
-        val pies = if (result == SessionResults.WIN) Economy.winPies(tier) else 0
+        val pies = if (rated && result == SessionResults.WIN) Economy.winPies(tier) else 0
         val xp = if (resigned && !rated) 0 else Economy.xpForBout(session.score, result == SessionResults.WIN)
         onFinish(BoutOutcome(
             sessionId = sessionId, bot = bot, score = session.score, botScore = botScore,
@@ -1142,6 +1476,7 @@ internal fun GameScreen(
             ratingBefore = rating, ratingAfter = ratingAfter, piesEarned = pies, xpEarned = xp,
             result = result, placement = placement, placementGamesAfter = placementGames,
             answers = session.answers, streakDays = 0,
+            seed = seed, startedAt = startedAt, rated = rated,
         ))
     }
 
@@ -1283,6 +1618,7 @@ internal fun GameScreen(
 
 @Composable
 internal fun ResultScreen(bout: BoutOutcome, name: String, onRematch: () -> Unit, onHome: () -> Unit) {
+    BackHandler(onBack = onHome)
     val title = when (bout.result) {
         SessionResults.WIN -> "VICTORY"
         SessionResults.DRAW -> "DRAW"

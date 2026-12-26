@@ -47,10 +47,14 @@ android {
         }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     lint { abortOnError = true; checkReleaseBuilds = false }
     testOptions { unitTests { isIncludeAndroidResources = true; all { it.maxHeapSize = "1536m"; it.forkEvery = 2; it.systemProperty("java.io.tmpdir", layout.buildDirectory.dir("test-tmp").get().asFile.apply { mkdirs() }.absolutePath) } } }
+}
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
 dependencies {
     implementation(libs.androidx.core.ktx)

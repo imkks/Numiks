@@ -64,8 +64,32 @@ data class SeedhiLevelDef(
     /** True for level 10, 20, … — finishing it completes the club. */
     val isClubFinale: Boolean get() = levelInClub == SeedhiLadder.LEVELS_PER_CLUB
 
+    /** True for levels 6..10 inside a club — slightly tighter than levels 1..5. */
+    val isSecondHalf: Boolean get() = levelInClub > SeedhiLadder.LEVELS_PER_CLUB / 2
+
     /** Card pairs for Flip Match levels; 0 for other types. */
     val pairs: Int get() = if (type == SeedhiPuzzleType.FLIP_MATCH) rows * cols / 2 else 0
+
+    /** Board size for Sudoku Mini levels (4×4 in Club 1, 6×6 from Club 2). */
+    fun sudokuSize(): com.imkks.pidangal.games.puzzle.SudokuSize =
+        if (gridSize <= 4) com.imkks.pidangal.games.puzzle.SudokuSize.FOUR
+        else com.imkks.pidangal.games.puzzle.SudokuSize.SIX
+
+    /** Sudoku Mini clue difficulty scaling across clubs 1..5 and club halves. */
+    fun sudokuDifficulty(): com.imkks.pidangal.games.puzzle.SudokuDifficulty = when {
+        club == 1 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
+            else com.imkks.pidangal.games.puzzle.SudokuDifficulty.EASY
+        club == 2 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
+            else com.imkks.pidangal.games.puzzle.SudokuDifficulty.EASY
+        club == 3 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.HARD
+            else com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
+        club == 4 -> com.imkks.pidangal.games.puzzle.SudokuDifficulty.HARD
+        else -> com.imkks.pidangal.games.puzzle.SudokuDifficulty.EXPERT
+    }
+
+    /** Reveal duration for mismatched Flip Match cards (tighter on higher clubs). */
+    fun flipMismatchDelayMs(): Long =
+        (900L - (difficulty - 1) * 90L - if (isSecondHalf) 50L else 0L).coerceAtLeast(450L)
 }
 
 /**

@@ -108,7 +108,18 @@ object Backup {
                 val incoming = RatingState(r.getString("scope"), r.optInt("value", 1200),
                     r.optInt("gamesPlayed"), r.optBoolean("placementDone"), r.optInt("placementGames"))
                 val current = db.ratingDao().get(incoming.scope)
-                if (current == null || incoming.gamesPlayed > current.gamesPlayed) db.ratingDao().upsert(incoming)
+                if (current == null || incoming.gamesPlayed > current.gamesPlayed) {
+                    db.ratingDao().upsert(incoming)
+                } else if (incoming.gamesPlayed == current.gamesPlayed &&
+                    ((incoming.placementDone && !current.placementDone) || incoming.placementGames > current.placementGames)
+                ) {
+                    db.ratingDao().upsert(
+                        current.copy(
+                            placementDone = current.placementDone || incoming.placementDone,
+                            placementGames = maxOf(current.placementGames, incoming.placementGames),
+                        ),
+                    )
+                }
             }
             val newSessionIds = mutableSetOf<String>()
             root.optJSONArray("sessions")?.forEachObj { s ->
@@ -183,9 +194,17 @@ object Backup {
             }
             root.optJSONObject("shields")?.let { s ->
                 val cur = db.shieldDao().get()
-                if (cur == null || s.optInt("count") > cur.count) db.shieldDao().upsert(
-                    ShieldState(count = s.optInt("count").coerceIn(0, 2),
-                        lastEarnedStreakDay = s.optInt("lastEarnedStreakDay")))
+                val incomingCount = s.optInt("count").coerceIn(0, PiRepository.MAX_SHIELDS)
+                val incomingLastEarned = s.optInt("lastEarnedStreakDay").coerceAtLeast(0)
+                if (cur == null) {
+                    db.shieldDao().upsert(ShieldState(count = incomingCount, lastEarnedStreakDay = incomingLastEarned))
+                } else {
+                    val mergedCount = maxOf(cur.count, incomingCount)
+                    val mergedLastEarned = maxOf(cur.lastEarnedStreakDay, incomingLastEarned)
+                    if (mergedCount != cur.count || mergedLastEarned != cur.lastEarnedStreakDay) {
+                        db.shieldDao().upsert(ShieldState(count = mergedCount, lastEarnedStreakDay = mergedLastEarned))
+                    }
+                }
             }
         }
         return ImportResult(sessionsAdded, db.ledgerDao().piesBalance(),

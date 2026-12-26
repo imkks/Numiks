@@ -60,7 +60,7 @@ data class DrillQuestion(
 /** Static per-family configuration for the practice UI. */
 data class DrillFamilyConfig(
     val family: DrillFamily,
-    /** Pace target at difficulty 1; scaled down as difficulty rises. */
+    /** Pace target at difficulty 1; scaled up as difficulty rises. */
     val baseParMs: Long,
     val minDifficulty: Int = 1,
     val maxDifficulty: Int = 5,
@@ -297,8 +297,13 @@ class DrillGenerator(
             }
             1 -> {
                 // What percent is part of whole? Integral by construction.
-                val percents = listOf(5, 10, 12, 15, 20, 25, 30, 40, 50, 60, 75, 80)
-                    .filter { difficulty > 1 || it in listOf(10, 20, 25, 50) }
+                val percents = when (difficulty) {
+                    1 -> listOf(10, 20, 25, 50)
+                    2 -> listOf(5, 10, 15, 20, 25, 30, 40, 50, 75)
+                    3 -> listOf(12, 15, 18, 24, 35, 45, 60, 80)
+                    4 -> listOf(16, 28, 36, 44, 55, 65, 72, 85)
+                    else -> listOf(17, 23, 37, 48, 56, 68, 84, 96)
+                }
                 val p = percents[random.nextInt(percents.size)]
                 val step = 100 / gcd(p, 100)
                 val whole = step * random.nextInt(2..(5 + 3 * difficulty))

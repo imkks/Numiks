@@ -1,5 +1,6 @@
 package com.imkks.pidangal.feature
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,21 +19,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.imkks.pidangal.data.DateKeys
 import com.imkks.pidangal.data.PiRepository
 import com.imkks.pidangal.data.PiSettings
 import com.imkks.pidangal.data.SeedhiProgress
 import com.imkks.pidangal.design.*
+import com.imkks.pidangal.domain.Streak
 import com.imkks.pidangal.games.drills.*
-import com.imkks.pidangal.games.puzzle.SudokuDifficulty
 import com.imkks.pidangal.games.puzzle.SudokuEngine
-import com.imkks.pidangal.games.puzzle.SudokuSize
 import com.imkks.pidangal.games.seedhi.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import kotlin.math.abs
 
@@ -54,7 +60,15 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
     var playing by remember { mutableStateOf(false) }
     var drills by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    val state = (progress ?: SeedhiProgress(level = 1, puzzleIdx = 0, combo = 0, skipsDate = "", skipsUsed = 0)).toState()
+    var lastSkip by remember { mutableStateOf<SeedhiSkipResult?>(null) }
+    var lastSkipSpendKey by remember { mutableStateOf("") }
+    var replayDef by remember { mutableStateOf<SeedhiLevelDef?>(null) }
+    var replayPuzzleIdx by remember { mutableIntStateOf(0) }
+    var showAllCompleted by remember { mutableStateOf(false) }
+    val persistedState = (progress ?: SeedhiProgress(level = 1, puzzleIdx = 0, combo = 0, skipsDate = "", skipsUsed = 0)).toState()
+    var localState by remember(persistedState) { mutableStateOf(persistedState) }
+    var localPies by remember(pies) { mutableIntStateOf(pies) }
+    val state = localState
     val def = SeedhiLadder.levelDef(state.level)
     val today = LocalDate.now()
 
@@ -62,134 +76,265 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
         DrillsScreen(repo, settings, onBack = { drills = false })
         return
     }
+    if (replayDef != null) {
+        val activeReplay = replayDef!!
+        SeedhiReplayPlay(
+            def = activeReplay,
+            puzzleIdx = replayPuzzleIdx,
+            onBack = { replayDef = null },
+            onSolved = {
+                if (replayPuzzleIdx + 1 >= SeedhiLadder.PUZZLES_PER_LEVEL) {
+                    message = "Replayed Level ${activeReplay.level} (${activeReplay.type.displayName}) — practice complete!"
+                    replayDef = null
+                } else {
+                    replayPuzzleIdx++
+                }
+            },
+        )
+        return
+    }
     if (playing) {
         SeedhiPlay(
-            state = state, pies = pies, settings = settings,
+            state = state, pies = localPies, settings = settings,
             onBack = { playing = false },
             onSolved = {
                 val res = SeedhiLadder.onSolve(state, today)
+                localState = res.state
+                lastSkip = null
                 scope.launch {
+                    val todayKey = DateKeys.today()
                     repo.updateSeedhi(res.state.toProgress())
                     repo.awardXp(res.xpKey, res.xpAwarded, "seedhi", null)
                     if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
-                    repo.qualifyStreak(com.imkks.pidangal.data.DateKeys.today())
+                    repo.applySeedhiSolveToQuests(todayKey)
+                    if (res.levelCompleted) repo.qualifyStreak(todayKey)
                 }
-                message = "+${res.xpAwarded} XP" + if (res.clubCompleted) " · Club complete +${res.piesAwarded} Pies!" else ""
+                message = buildString {
+                    append("+${res.xpAwarded} XP")
+                    if (res.levelCompleted) append(" · Level ${state.level} clear!")
+                    if (res.clubCompleted) append(" · Club complete +${res.piesAwarded} Pies!")
+                }
                 playing = false
             },
             onSkip = {
-                val res = SeedhiLadder.onSkip(state, today, pies)
+                val res = SeedhiLadder.onSkip(state, today, localPies)
                 if (res.accepted) {
+                    val spendKey = "seedhi:skip:${state.level}:${state.puzzleIdx}:${System.currentTimeMillis()}"
+                    localState = res.state
+                    localPies -= res.piesSpent
+                    lastSkip = if (!res.clubCompleted) res else null
+                    lastSkipSpendKey = spendKey
                     scope.launch {
-                        if (res.piesSpent > 0) repo.spendPies(
-                            "seedhi:skip:${state.level}:${state.puzzleIdx}:${System.currentTimeMillis()}",
-                            res.piesSpent, "seedhi_skip", null)
+                        if (res.piesSpent > 0) repo.spendPies(spendKey, res.piesSpent, "seedhi_skip", null)
                         repo.updateSeedhi(res.state.toProgress())
                         if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
                     }
                     message = if (res.freeSkip) "Skipped (free)" else "Skipped (−${res.piesSpent} Pies)"
                     playing = false
-                } else message = "Not enough Pies to skip"
+                } else {
+                    message = "Not enough Pies to skip"
+                }
             },
             onHint = {
-                val res = SeedhiLadder.onHint(state, pies)
+                val res = SeedhiLadder.onHint(localState, localPies)
                 if (res.accepted) {
+                    val hintIdx = localState.hintsUsed
+                    localState = res.state
+                    localPies -= res.piesSpent
                     scope.launch {
                         if (res.piesSpent > 0) repo.spendPies(
-                            "seedhi:hint:${state.level}:${state.puzzleIdx}:${state.hintsUsed}",
-                            res.piesSpent, "seedhi_hint", null)
+                            "seedhi:hint:${state.level}:${state.puzzleIdx}:$hintIdx",
+                            res.piesSpent, "seedhi_hint", null,
+                        )
                         repo.updateSeedhi(res.state.toProgress())
                     }
                     true
-                } else { message = "Not enough Pies for a hint"; false }
+                } else {
+                    message = "Not enough Pies for a hint"
+                    false
+                }
             },
         )
         return
     }
 
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 24.dp)) {
+    val liveCombo = SeedhiLadder.effectiveCombo(state, today)
+    val liveMult = SeedhiLadder.comboMultiplier(liveCombo)
+    val journeyStart = if (showAllCompleted) 1 else maxOf(1, state.level - 3)
+    val journeyCount = (state.level + 8 - journeyStart + 1).coerceAtLeast(12)
+
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
         item {
             Spacer(Modifier.height(24.dp))
             SectionLabel("Pi Seedhi", color = MidnightArena.Violet)
             Spacer(Modifier.height(8.dp))
-            Text("Seedhi chadho.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                fontSize = 44.sp, color = MidnightArena.Text)
+            Text(
+                "Seedhi chadho.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = 44.sp, color = MidnightArena.Text,
+            )
             Spacer(Modifier.height(6.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 item { StatChip("Club ${def.club}", icon = Icons.Filled.EmojiEvents, tint = MidnightArena.Violet) }
-                item { StatChip("Combo ×${SeedhiLadder.comboMultiplier(SeedhiLadder.effectiveCombo(state, today) + 1)}",
-                    icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime) }
-                item { PiesChip(pies) }
-                item { StatChip("${SeedhiLadder.freeSkipsRemaining(state, today)} free skips",
-                    icon = Icons.Filled.SkipNext, tint = MidnightArena.Cyan) }
+                item {
+                    StatChip(
+                        if (liveCombo > 0) "Combo $liveCombo · ×$liveMult" else "Combo ×1",
+                        icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime,
+                    )
+                }
+                item { PiesChip(localPies) }
+                item {
+                    StatChip(
+                        "${SeedhiLadder.freeSkipsRemaining(state, today)} free skips",
+                        icon = Icons.Filled.SkipNext, tint = MidnightArena.Cyan,
+                    )
+                }
             }
             if (message.isNotEmpty()) {
                 Spacer(Modifier.height(12.dp))
-                Text(message, color = MidnightArena.Lime, fontWeight = FontWeight.Bold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(message, color = MidnightArena.Lime, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    val undoable = lastSkip
+                    if (undoable != null) {
+                        TextButton(
+                            onClick = {
+                                localState = undoable.previousState
+                                localPies += undoable.piesSpent
+                                val refundKey = "seedhi:skip-undo:$lastSkipSpendKey"
+                                lastSkip = null
+                                scope.launch {
+                                    repo.updateSeedhi(undoable.previousState.toProgress())
+                                    if (undoable.piesSpent > 0) {
+                                        repo.awardPies(refundKey, undoable.piesSpent, "seedhi_skip_undo", null)
+                                    }
+                                }
+                                message = if (undoable.piesSpent > 0) "Skip undone (+${undoable.piesSpent} Pies refunded)"
+                                else "Skip undone"
+                            },
+                        ) {
+                            Text("Undo", color = MidnightArena.Gold, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(18.dp))
             GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp, borderColor = MidnightArena.Violet) {
-                SectionLabel("Level ${state.level} · Puzzle ${state.puzzleIdx + 1} of ${SeedhiLadder.PUZZLES_PER_LEVEL}",
-                    color = MidnightArena.Violet)
+                SectionLabel(
+                    "Level ${state.level} · Puzzle ${state.puzzleIdx + 1} of ${SeedhiLadder.PUZZLES_PER_LEVEL}",
+                    color = MidnightArena.Violet,
+                )
                 Spacer(Modifier.height(8.dp))
-                Text(def.type.displayName, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                    fontSize = 44.sp, color = MidnightArena.Text)
-                Text("${def.rows}×${def.cols} · difficulty ${def.difficulty}" +
-                    if (def.isClubFinale) " · club finale — 75 Pies" else "",
-                    color = MidnightArena.Muted)
+                Text(
+                    def.type.displayName, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    fontSize = 44.sp, color = MidnightArena.Text,
+                )
+                Text(
+                    "${def.rows}×${def.cols} · difficulty ${def.difficulty}" +
+                        (if (def.isSecondHalf) " (harder)" else "") +
+                        if (def.isClubFinale) " · club finale — 75 Pies" else "",
+                    color = MidnightArena.Muted,
+                )
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     repeat(SeedhiLadder.PUZZLES_PER_LEVEL) { i ->
-                        Box(Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(4.dp))
-                            .background(if (i < state.puzzleIdx) MidnightArena.Lime
-                                else if (i == state.puzzleIdx) MidnightArena.Violet else MidnightArena.Elevated))
+                        Box(
+                            Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(4.dp))
+                                .background(
+                                    if (i < state.puzzleIdx) MidnightArena.Lime
+                                    else if (i == state.puzzleIdx) MidnightArena.Violet else MidnightArena.Elevated,
+                                ),
+                        )
                     }
                 }
                 Spacer(Modifier.height(18.dp))
-                PrimaryCta("Play ${def.type.displayName}", onClick = { playing = true },
-                    modifier = Modifier.fillMaxWidth())
+                PrimaryCta(
+                    "Play ${def.type.displayName}", onClick = { message = ""; lastSkip = null; playing = true },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
             Spacer(Modifier.height(20.dp))
-            SectionLabel("Journey")
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                SectionLabel("Journey", modifier = Modifier.weight(1f))
+                if (state.level > 4) {
+                    Text(
+                        if (showAllCompleted) "Recent only" else "Show levels 1–${state.level - 1}",
+                        color = MidnightArena.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { showAllCompleted = !showAllCompleted }.padding(4.dp),
+                    )
+                }
+            }
             Spacer(Modifier.height(12.dp))
         }
-        items(SeedhiLadder.levelDefs(maxOf(1, state.level - 2), 12)) { d ->
+        items(SeedhiLadder.levelDefs(journeyStart, journeyCount)) { d ->
             val current = d.level == state.level
             val done = d.level < state.level
-            Row(verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(vertical = 5.dp)) {
-                Box(Modifier.size(48.dp).clip(CircleShape)
-                    .background(when { current -> MidnightArena.Violet; done -> MidnightArena.Lime.copy(alpha = 0.2f); else -> MidnightArena.Card })
-                    .border(1.dp, if (current) MidnightArena.Violet else MidnightArena.Border, CircleShape),
-                    contentAlignment = Alignment.Center) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(enabled = done) {
+                        replayDef = d
+                        replayPuzzleIdx = 0
+                    }
+                    .padding(vertical = 5.dp),
+            ) {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape)
+                        .background(
+                            when {
+                                current -> MidnightArena.Violet
+                                done -> MidnightArena.Lime.copy(alpha = 0.2f)
+                                else -> MidnightArena.Card
+                            },
+                        )
+                        .border(1.dp, if (current) MidnightArena.Violet else MidnightArena.Border, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
                     if (done) Icon(Icons.Filled.Check, null, tint = MidnightArena.Lime)
-                    else Text("${d.level}", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        color = if (current) Color.White else MidnightArena.Muted, fontSize = 18.sp)
+                    else Text(
+                        "${d.level}", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        color = if (current) Color.White else MidnightArena.Muted, fontSize = 18.sp,
+                    )
                 }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Level ${d.level} · ${d.type.displayName}",
+                    Text(
+                        "Level ${d.level} · ${d.type.displayName}",
                         color = if (current) MidnightArena.Text else MidnightArena.Muted,
-                        fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
-                    Text("Club ${d.club}" + if (d.isClubFinale) " · finale +75 Pies" else "",
-                        color = MidnightArena.Faint, fontSize = 12.sp)
+                        fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
+                    )
+                    Text(
+                        "Club ${d.club} · ${d.rows}×${d.cols}" + if (d.isClubFinale) " · finale +75 Pies" else "",
+                        color = MidnightArena.Faint, fontSize = 12.sp,
+                    )
                 }
-                if (current) StatChip("You are here", tint = MidnightArena.Violet)
+                when {
+                    current -> StatChip("You are here", tint = MidnightArena.Violet)
+                    done -> StatChip("Replay", tint = MidnightArena.Cyan)
+                }
             }
         }
         item {
             Spacer(Modifier.height(20.dp))
             GlassCard(Modifier.fillMaxWidth(), onClick = { drills = true }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                        .background(MidnightArena.Lime.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
+                            .background(MidnightArena.Lime.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(Icons.Filled.FitnessCenter, null, tint = MidnightArena.Lime)
                     }
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Akhada Drills", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = MidnightArena.Text)
-                        Text("Tables, squares, HCF, percentages… 20-question sets", color = MidnightArena.Muted, fontSize = 13.sp)
+                        Text("11 families · 5 levels · count or timed sets", color = MidnightArena.Muted, fontSize = 13.sp)
                     }
                     Icon(Icons.Filled.ChevronRight, null, tint = MidnightArena.Muted)
                 }
@@ -203,40 +348,123 @@ private fun SeedhiPlay(
     state: SeedhiState, pies: Int, settings: PiSettings,
     onBack: () -> Unit, onSolved: () -> Unit, onSkip: () -> Unit, onHint: () -> Boolean,
 ) {
+    BackHandler(onBack = onBack)
     val def = SeedhiLadder.levelDef(state.level)
     val seed = SeedhiLadder.currentPuzzleSeed(state)
-    var hintTick by remember { mutableIntStateOf(0) }
+    var hintTick by remember(state.level, state.puzzleIdx) { mutableIntStateOf(0) }
+    var feedback by remember(state.level, state.puzzleIdx) { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
             Column(Modifier.weight(1f)) {
                 Text(def.type.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
-                Text("Level ${state.level} · puzzle ${state.puzzleIdx + 1}/${SeedhiLadder.PUZZLES_PER_LEVEL}",
-                    color = MidnightArena.Muted, fontSize = 13.sp)
+                Text(
+                    "Level ${state.level} · puzzle ${state.puzzleIdx + 1}/${SeedhiLadder.PUZZLES_PER_LEVEL} · ${def.rows}×${def.cols}",
+                    color = MidnightArena.Muted, fontSize = 13.sp,
+                )
             }
             PiesChip(pies)
         }
+        if (feedback.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(feedback, color = MidnightArena.Rose, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
         Spacer(Modifier.height(14.dp))
         Box(Modifier.weight(1f)) {
-            when (def.type) {
-                SeedhiPuzzleType.QUEENS -> QueensPlay(def, seed, hintTick, onSolved)
-                SeedhiPuzzleType.TANGO -> TangoPlay(def, seed, hintTick, onSolved)
-                SeedhiPuzzleType.ZIP -> ZipPlay(def, seed, hintTick, onSolved)
-                SeedhiPuzzleType.SUDOKU_MINI -> SudokuMiniPlay(def, seed, hintTick, onSolved)
-                SeedhiPuzzleType.FLIP_MATCH -> FlipPlay(def, seed, onSolved)
+            key(state.level, state.puzzleIdx, seed) {
+                when (def.type) {
+                    SeedhiPuzzleType.QUEENS -> QueensPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.TANGO -> TangoPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.ZIP -> ZipPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.SUDOKU_MINI -> SudokuMiniPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.FLIP_MATCH -> FlipPlay(def, seed, hintTick, onSolved)
+                }
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             SecondaryCta(
                 text = "Hint" + if (SeedhiLadder.nextHintCost(state) == 0) " (free)" else " (${SeedhiLadder.nextHintCost(state)} Pies)",
-                onClick = { if (onHint()) hintTick++ }, modifier = Modifier.weight(1f))
+                onClick = {
+                    if (onHint()) {
+                        feedback = ""
+                        hintTick++
+                    } else {
+                        feedback = "Not enough Pies for a hint"
+                    }
+                },
+                modifier = Modifier.weight(1f),
+            )
             SecondaryCta(
                 text = "Skip" + if (SeedhiLadder.nextSkipCost(state, LocalDate.now()) == 0) " (free)"
-                    else " (${SeedhiLadder.nextSkipCost(state, LocalDate.now())} Pies)",
-                onClick = onSkip, modifier = Modifier.weight(1f))
+                else " (${SeedhiLadder.nextSkipCost(state, LocalDate.now())} Pies)",
+                onClick = onSkip,
+                modifier = Modifier.weight(1f),
+            )
         }
         Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun SeedhiReplayPlay(
+    def: SeedhiLevelDef,
+    puzzleIdx: Int,
+    onBack: () -> Unit,
+    onSolved: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val seed = SeedhiLadder.puzzleSeed(def.level, puzzleIdx)
+    var hintTick by remember(def.level, puzzleIdx) { mutableIntStateOf(0) }
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+            Column(Modifier.weight(1f)) {
+                Text(def.type.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
+                Text(
+                    "Replay · Level ${def.level} · puzzle ${puzzleIdx + 1}/${SeedhiLadder.PUZZLES_PER_LEVEL} · ${def.rows}×${def.cols}",
+                    color = MidnightArena.Cyan, fontSize = 13.sp,
+                )
+            }
+            StatChip("Practice", tint = MidnightArena.Cyan)
+        }
+        Spacer(Modifier.height(14.dp))
+        Box(Modifier.weight(1f)) {
+            key(def.level, puzzleIdx, seed) {
+                when (def.type) {
+                    SeedhiPuzzleType.QUEENS -> QueensPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.TANGO -> TangoPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.ZIP -> ZipPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.SUDOKU_MINI -> SudokuMiniPlay(def, seed, hintTick, onSolved)
+                    SeedhiPuzzleType.FLIP_MATCH -> FlipPlay(def, seed, hintTick, onSolved)
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            SecondaryCta(
+                text = "Hint (practice)",
+                onClick = { hintTick++ },
+                modifier = Modifier.weight(1f),
+            )
+            SecondaryCta(
+                text = "Next puzzle",
+                onClick = onSolved,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+@Composable
+private fun PuzzleLoading(label: String) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(color = MidnightArena.Violet)
+            Spacer(Modifier.height(12.dp))
+            Text(label, color = MidnightArena.Muted, fontSize = 14.sp)
+        }
     }
 }
 
@@ -247,172 +475,400 @@ private val REGION_COLORS = listOf(
 
 @Composable
 private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: () -> Unit) {
-    val puzzle = remember { QueensGenerator.generate(def.gridSize, seed) }
-    var queens by remember { mutableStateOf<Set<Cell>>(emptySet()) }
-    var hinted by remember { mutableStateOf<Set<Cell>>(emptySet()) }
-    LaunchedEffect(hintTick) {
-        if (hintTick > 0) puzzle.solution.firstOrNull { it !in queens }?.let { hinted = hinted + it }
+    val puzzle by produceState<QueensPuzzle?>(null, def.gridSize, seed) {
+        value = withContext(Dispatchers.Default) { QueensGenerator.generate(def.gridSize, seed) }
     }
-    val check = puzzle.check(queens)
+    val active = puzzle
+    if (active == null) {
+        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Queens…")
+        return
+    }
+    var queens by remember(seed) { mutableStateOf<Set<Cell>>(emptySet()) }
+    var hinted by remember(seed) { mutableStateOf<Set<Cell>>(emptySet()) }
+    LaunchedEffect(hintTick) {
+        if (hintTick > 0) {
+            val wrong = active.wrongQueens(queens)
+            if (wrong.isNotEmpty()) {
+                queens = queens - wrong.first()
+            }
+            active.hintCell(queens)?.let { target ->
+                hinted = hinted + target
+                val next = queens + target
+                queens = next
+                if (active.check(next).isSolved) onSolved()
+            }
+        }
+    }
+    val check = active.check(queens)
     Column {
-        Text("One queen per row, column & colour region. Queens can't touch, even diagonally.",
-            color = MidnightArena.Muted, fontSize = 13.sp)
+        Text(
+            "One queen per row, column & colour region. Queens can't touch, even diagonally.",
+            color = MidnightArena.Muted, fontSize = 13.sp,
+        )
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             for (r in 0 until def.gridSize) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                     for (c in 0 until def.gridSize) {
                         val cell = Cell(r, c)
-                        Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                            .background(REGION_COLORS[puzzle.regionAt(cell) % REGION_COLORS.size].copy(alpha = 0.28f))
-                            .border(1.dp, if (cell in hinted) MidnightArena.Lime else MidnightArena.Border, RoundedCornerShape(10.dp))
-                            .clickable {
-                                queens = if (cell in queens) queens - cell else queens + cell
-                                if (puzzle.check(queens).complete) onSolved()
-                            }, contentAlignment = Alignment.Center) {
-                            if (cell in queens) Text("♛", fontSize = 28.sp, color = MidnightArena.Text)
-                            else if (cell in hinted) Text("·", fontSize = 28.sp, color = MidnightArena.Lime)
+                        val isConflict = cell in check.conflictCells
+                        Box(
+                            Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isConflict) MidnightArena.Rose.copy(alpha = 0.35f)
+                                    else REGION_COLORS[active.regionAt(cell) % REGION_COLORS.size].copy(alpha = 0.28f),
+                                )
+                                .border(
+                                    if (isConflict || cell in hinted) 2.dp else 1.dp,
+                                    when {
+                                        isConflict -> MidnightArena.Rose
+                                        cell in hinted -> MidnightArena.Lime
+                                        else -> MidnightArena.Border
+                                    },
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    val next = if (cell in queens) queens - cell else queens + cell
+                                    queens = next
+                                    if (active.check(next).isSolved) onSolved()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (cell in queens) Text(
+                                "♛", fontSize = if (def.gridSize >= 8) 22.sp else 28.sp,
+                                color = if (isConflict) MidnightArena.Rose else MidnightArena.Text,
+                            ) else if (cell in hinted) Text("·", fontSize = 28.sp, color = MidnightArena.Lime)
                         }
                     }
                 }
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text("${queens.size}/${def.gridSize} queens" +
-            if (check.problem != null) " · conflict!" else "",
-            color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted)
+        Text(
+            "${queens.size}/${def.gridSize} queens" +
+                if (check.problem != null) " · conflict!" else "",
+            color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted,
+        )
     }
 }
 
 @Composable
 private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: () -> Unit) {
-    val puzzle = remember { TangoGenerator.generate(def.gridSize, seed) }
-    var grid by remember { mutableStateOf(puzzle.startGrid()) }
+    val puzzle by produceState<TangoPuzzle?>(null, def.gridSize, def.difficulty, def.isSecondHalf, seed) {
+        value = withContext(Dispatchers.Default) {
+            val (targetConstraints, targetGivens) = TangoGenerator.targetsFor(def.gridSize, def.difficulty, def.isSecondHalf)
+            TangoGenerator.generate(def.gridSize, seed, targetConstraints, targetGivens)
+        }
+    }
+    val active = puzzle
+    if (active == null) {
+        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Tango…")
+        return
+    }
+    var grid by remember(seed) { mutableStateOf(active.startGrid()) }
     LaunchedEffect(hintTick) {
         if (hintTick > 0) {
-            outer@ for (r in 0 until def.gridSize) for (c in 0 until def.gridSize) {
-                if (grid[r][c] == null) {
-                    grid = grid.mapIndexed { rr, row -> row.mapIndexed { cc, v ->
-                        if (rr == r && cc == c) puzzle.solution[r][c] else v } }
-                    break@outer
+            active.hintCell(grid)?.let { (cell, symbol) ->
+                val nextGrid = grid.mapIndexed { rr, row ->
+                    row.mapIndexed { cc, v -> if (rr == cell.row && cc == cell.col) symbol else v }
                 }
+                grid = nextGrid
+                if (active.check(nextGrid).isSolved) onSolved()
             }
         }
     }
+    val check = active.check(grid)
+    val n = def.gridSize
     Column {
-        Text("Fill ☀/☾ — equal numbers per row & column, never three in a row. = same, × different.",
-            color = MidnightArena.Muted, fontSize = 13.sp)
+        Text(
+            "Fill ☀/☾ — equal numbers per row & column, never three in a row. = same, × different.",
+            color = MidnightArena.Muted, fontSize = 13.sp,
+        )
         Spacer(Modifier.height(12.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (r in 0 until def.gridSize) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    for (c in 0 until def.gridSize) {
-                        val given = puzzle.givens.containsKey(Cell(r, c))
-                        val v = grid[r][c]
-                        Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                            .background(if (given) MidnightArena.Elevated else MidnightArena.Card)
-                            .border(1.dp, MidnightArena.Border, RoundedCornerShape(10.dp))
-                            .clickable(enabled = !given) {
-                                val next = when (v) { null -> TangoCell.SUN; TangoCell.SUN -> TangoCell.MOON; TangoCell.MOON -> null }
-                                grid = grid.mapIndexed { rr, row -> row.mapIndexed { cc, old ->
-                                    if (rr == r && cc == c) next else old } }
-                                if (puzzle.check(grid).complete) onSolved()
-                            }, contentAlignment = Alignment.Center) {
-                            Text(v?.glyph ?: "", fontSize = 26.sp,
-                                color = if (v == TangoCell.SUN) MidnightArena.Gold else MidnightArena.Cyan)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val gap = 6.dp
+            val cellSize = (maxWidth - gap * (n - 1)) / n
+            val boardSide = cellSize * n + gap * (n - 1)
+            Box(Modifier.size(boardSide).align(Alignment.Center)) {
+                Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                    for (r in 0 until n) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                            for (c in 0 until n) {
+                                val cell = Cell(r, c)
+                                val given = active.givens.containsKey(cell)
+                                val v = grid[r][c]
+                                val conflict = cell in check.conflictCells
+                                Box(
+                                    Modifier.size(cellSize).clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            when {
+                                                conflict -> MidnightArena.Rose.copy(alpha = 0.24f)
+                                                given -> MidnightArena.Elevated
+                                                else -> MidnightArena.Card
+                                            },
+                                        )
+                                        .border(
+                                            if (conflict) 1.5.dp else 1.dp,
+                                            if (conflict) MidnightArena.Rose else MidnightArena.Border,
+                                            RoundedCornerShape(10.dp),
+                                        )
+                                        .clickable(enabled = !given) {
+                                            val next = when (v) {
+                                                null -> TangoCell.SUN
+                                                TangoCell.SUN -> TangoCell.MOON
+                                                TangoCell.MOON -> null
+                                            }
+                                            val nextGrid = grid.mapIndexed { rr, row ->
+                                                row.mapIndexed { cc, old -> if (rr == r && cc == c) next else old }
+                                            }
+                                            grid = nextGrid
+                                            if (active.check(nextGrid).isSolved) onSolved()
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        v?.glyph ?: "", fontSize = if (n >= 8) 20.sp else 26.sp,
+                                        color = if (v == TangoCell.SUN) MidnightArena.Gold else MidnightArena.Cyan,
+                                    )
+                                }
+                            }
                         }
+                    }
+                }
+                // Render = and × constraint badges directly on shared borders between adjacent cells.
+                val badgeSize = if (n >= 8) 18.dp else 22.dp
+                for (constraint in active.constraints) {
+                    val horizontal = constraint.a.row == constraint.b.row
+                    val minR = minOf(constraint.a.row, constraint.b.row)
+                    val minC = minOf(constraint.a.col, constraint.b.col)
+                    val centerX = if (horizontal) {
+                        (cellSize + gap) * minC + cellSize + gap / 2
+                    } else {
+                        (cellSize + gap) * minC + cellSize / 2
+                    }
+                    val centerY = if (horizontal) {
+                        (cellSize + gap) * minR + cellSize / 2
+                    } else {
+                        (cellSize + gap) * minR + cellSize + gap / 2
+                    }
+                    val va = grid[constraint.a.row][constraint.a.col]
+                    val vb = grid[constraint.b.row][constraint.b.col]
+                    val violated = va != null && vb != null && (va == vb) != constraint.equal
+                    Box(
+                        Modifier
+                            .offset(x = centerX - badgeSize / 2, y = centerY - badgeSize / 2)
+                            .size(badgeSize)
+                            .clip(CircleShape)
+                            .background(if (violated) MidnightArena.Rose else MidnightArena.Surface)
+                            .border(
+                                1.dp,
+                                if (violated) MidnightArena.Rose else MidnightArena.Gold.copy(alpha = 0.7f),
+                                CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (constraint.equal) "=" else "×",
+                            fontSize = if (n >= 8) 11.sp else 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (violated) Color.White else MidnightArena.Gold,
+                        )
                     }
                 }
             }
         }
         Spacer(Modifier.height(10.dp))
-        val check = puzzle.check(grid)
-        Text(if (check.problem != null) "Rule broken — adjust a cell" else "Tap a cell: ☀ → ☾ → empty",
-            color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted, fontSize = 13.sp)
+        val hintText = when (check.problem) {
+            TangoProblem.CONSTRAINT_VIOLATED -> "A = or × clue is broken"
+            TangoProblem.THREE_IN_A_LINE -> "Three identical symbols in a line"
+            TangoProblem.COUNT_EXCEEDED -> "Too many ☀ or ☾ in a row/column"
+            TangoProblem.GIVEN_CHANGED, TangoProblem.WRONG_SIZE -> "Rule broken — adjust a cell"
+            null -> "Tap a cell: ☀ → ☾ → empty"
+        }
+        Text(
+            hintText,
+            color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted, fontSize = 13.sp,
+        )
     }
 }
 
 @Composable
 private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: () -> Unit) {
-    val puzzle = remember { ZipGenerator.generate(def.gridSize, seed) }
-    var path by remember { mutableStateOf(listOf(puzzle.startCell)) }
+    val puzzle by produceState<ZipPuzzle?>(null, def.gridSize, def.difficulty, def.isSecondHalf, seed) {
+        value = withContext(Dispatchers.Default) {
+            val waypoints = ZipGenerator.waypointsFor(def.gridSize, def.difficulty, def.isSecondHalf)
+            ZipGenerator.generate(def.gridSize, seed, waypoints)
+        }
+    }
+    val active = puzzle
+    if (active == null) {
+        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Zip…")
+        return
+    }
+    var path by remember(seed) { mutableStateOf(listOf(active.startCell)) }
+    LaunchedEffect(hintTick) {
+        if (hintTick > 0) {
+            val directNext = active.hintNext(path)
+            val nextPath = if (directNext != null) {
+                path + directNext
+            } else {
+                // Rewind to longest matching prefix of solution and step forward one cell.
+                var common = 0
+                while (common < path.size && common < active.solution.size && path[common] == active.solution[common]) {
+                    common++
+                }
+                val base = if (common == 0) listOf(active.startCell) else path.take(common)
+                val step = active.hintNext(base)
+                if (step != null) base + step else base
+            }
+            path = nextPath
+            if (active.check(nextPath).isSolved) onSolved()
+        }
+    }
+    val check = active.check(path)
     Column {
-        Text("Draw one path through every cell, hitting numbers in order.",
-            color = MidnightArena.Muted, fontSize = 13.sp)
+        Text(
+            "Draw one path through every cell, hitting numbers in order.",
+            color = MidnightArena.Muted, fontSize = 13.sp,
+        )
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             for (r in 0 until def.gridSize) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
                     for (c in 0 until def.gridSize) {
                         val cell = Cell(r, c)
-                        val wp = puzzle.waypointAt(cell)
+                        val wp = active.waypointAt(cell)
                         val inPath = cell in path
-                        Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                            .background(when {
-                                cell == path.last() -> MidnightArena.Lime.copy(alpha = 0.35f)
-                                inPath -> MidnightArena.Violet.copy(alpha = 0.35f)
-                                else -> MidnightArena.Card
-                            })
-                            .border(1.dp, if (wp != null) MidnightArena.Gold else MidnightArena.Border, RoundedCornerShape(10.dp))
-                            .clickable {
-                                val last = path.last()
-                                val adjacent = abs(last.row - r) + abs(last.col - c) == 1
-                                when {
-                                    cell == last && path.size > 1 -> path = path.dropLast(1)
-                                    adjacent && cell !in path -> {
-                                        path = path + cell
-                                        if (puzzle.check(path).complete) onSolved()
+                        val isHead = cell == path.last()
+                        Box(
+                            Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        isHead && check.problem != null -> MidnightArena.Rose.copy(alpha = 0.35f)
+                                        isHead -> MidnightArena.Lime.copy(alpha = 0.35f)
+                                        inPath -> MidnightArena.Violet.copy(alpha = 0.35f)
+                                        else -> MidnightArena.Card
+                                    },
+                                )
+                                .border(
+                                    if (wp != null) 1.5.dp else 1.dp,
+                                    if (wp != null) MidnightArena.Gold else MidnightArena.Border,
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable {
+                                    val last = path.last()
+                                    val adjacent = abs(last.row - r) + abs(last.col - c) == 1
+                                    when {
+                                        cell == last && path.size > 1 -> path = path.dropLast(1)
+                                        adjacent && cell !in path -> {
+                                            val next = path + cell
+                                            path = next
+                                            if (active.check(next).isSolved) onSolved()
+                                        }
                                     }
-                                }
-                            }, contentAlignment = Alignment.Center) {
-                            if (wp != null) Text("$wp", fontFamily = BarlowCondensed,
-                                fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Gold)
-                            else if (inPath) Box(Modifier.size(10.dp).clip(CircleShape).background(MidnightArena.Text))
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (wp != null) Text(
+                                "$wp", fontFamily = BarlowCondensed,
+                                fontWeight = FontWeight.Bold, fontSize = if (def.gridSize >= 8) 18.sp else 22.sp,
+                                color = MidnightArena.Gold,
+                            ) else if (inPath) Box(Modifier.size(10.dp).clip(CircleShape).background(MidnightArena.Text))
                         }
                     }
                 }
             }
         }
         Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("${path.size}/${puzzle.cellCount} cells", color = MidnightArena.Muted,
-                modifier = Modifier.weight(1f))
-            Text("Undo", color = MidnightArena.Lime, fontWeight = FontWeight.Bold,
-                modifier = Modifier.clickable { if (path.size > 1) path = path.dropLast(1) }.padding(4.dp))
-            Text("Restart", color = MidnightArena.Rose, fontWeight = FontWeight.Bold,
-                modifier = Modifier.clickable { path = listOf(puzzle.startCell) }.padding(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER) "Number out of order — undo"
+                else "${path.size}/${active.cellCount} cells",
+                color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "Undo", color = MidnightArena.Lime, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable { if (path.size > 1) path = path.dropLast(1) }.padding(6.dp),
+            )
+            Text(
+                "Restart", color = MidnightArena.Rose, fontWeight = FontWeight.Bold,
+                modifier = Modifier.clickable { path = listOf(active.startCell) }.padding(6.dp),
+            )
         }
     }
 }
 
 @Composable
 private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: () -> Unit) {
-    val size = if (def.gridSize <= 4) SudokuSize.SIX else SudokuSize.SIX
-    val puzzle = remember { SudokuEngine.generate(size, SudokuDifficulty.EASY, seed) }
-    var grid by remember { mutableStateOf(puzzle.givens) }
-    var selected by remember { mutableIntStateOf(-1) }
+    val size = def.sudokuSize()
+    val difficulty = def.sudokuDifficulty()
+    val puzzle by produceState<com.imkks.pidangal.games.puzzle.SudokuPuzzle?>(null, size, difficulty, seed) {
+        value = withContext(Dispatchers.Default) { SudokuEngine.generate(size, difficulty, seed) }
+    }
+    val active = puzzle
+    if (active == null) {
+        PuzzleLoading("Building ${size.size}×${size.size} Sudoku Mini…")
+        return
+    }
+    val n = size.size
+    var grid by remember(seed) { mutableStateOf(active.givens) }
+    var selected by remember(seed) { mutableIntStateOf(-1) }
+    val conflicts = remember(grid) { SudokuEngine.conflicts(grid, size) }
     LaunchedEffect(hintTick) {
         if (hintTick > 0) {
-            val i = grid.indices.firstOrNull { grid[it] == 0 }
-            if (i != null) grid = grid.toMutableList().also { it[i] = puzzle.solution[i] }
+            val target = grid.indices.firstOrNull { grid[it] != active.solution[it] }
+            if (target != null) {
+                val next = grid.toMutableList().also { it[target] = active.solution[target] }
+                grid = next
+                if (SudokuEngine.isSolved(next, size)) onSolved()
+            }
         }
     }
     Column {
-        Text("Sudoku Mini 6×6 — 1–6 in every row, column & box.", color = MidnightArena.Muted, fontSize = 13.sp)
+        Text(
+            "Sudoku Mini ${n}×$n (${difficulty.name.lowercase().replaceFirstChar { it.uppercase() }}) — 1–$n in every row, column & box.",
+            color = MidnightArena.Muted, fontSize = 13.sp,
+        )
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            for (r in 0 until 6) {
+            for (r in 0 until n) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
-                    for (c in 0 until 6) {
-                        val i = r * 6 + c
-                        val given = puzzle.isGiven(i)
-                        Box(Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                            .background(if (i == selected) MidnightArena.Lime.copy(alpha = 0.18f) else MidnightArena.Card)
-                            .border(1.dp, MidnightArena.Border, RoundedCornerShape(10.dp))
-                            .clickable { if (!given) selected = i }, contentAlignment = Alignment.Center) {
-                            if (grid[i] != 0) Text("${grid[i]}", fontFamily = BarlowCondensed,
-                                fontWeight = FontWeight.Bold, fontSize = 26.sp,
-                                color = if (given) MidnightArena.Muted else MidnightArena.Lime)
+                    for (c in 0 until n) {
+                        val i = r * n + c
+                        val given = active.isGiven(i)
+                        val isConflict = i in conflicts
+                        Box(
+                            Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    when {
+                                        i == selected -> MidnightArena.Lime.copy(alpha = 0.22f)
+                                        isConflict -> MidnightArena.Rose.copy(alpha = 0.20f)
+                                        (r / size.boxRows + c / size.boxCols) % 2 == 0 -> MidnightArena.Card
+                                        else -> MidnightArena.Surface
+                                    },
+                                )
+                                .border(
+                                    if (isConflict || i == selected) 1.5.dp else 1.dp,
+                                    when {
+                                        isConflict -> MidnightArena.Rose
+                                        i == selected -> MidnightArena.Lime
+                                        else -> MidnightArena.Border
+                                    },
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable { if (!given) selected = i },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (grid[i] != 0) Text(
+                                "${grid[i]}", fontFamily = BarlowCondensed,
+                                fontWeight = FontWeight.Bold, fontSize = if (n == 4) 32.sp else 26.sp,
+                                color = when {
+                                    isConflict -> MidnightArena.Rose
+                                    given -> MidnightArena.Muted
+                                    else -> MidnightArena.Lime
+                                },
+                            )
                         }
                     }
                 }
@@ -420,51 +876,104 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
         }
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            for (d in 1..6) {
-                Box(Modifier.weight(1f).height(54.dp).clip(RoundedCornerShape(14.dp))
+            for (d in 1..n) {
+                Box(
+                    Modifier.weight(1f).height(54.dp).clip(RoundedCornerShape(14.dp))
+                        .background(MidnightArena.Card).border(1.dp, MidnightArena.Border, RoundedCornerShape(14.dp))
+                        .clickable {
+                            if (selected >= 0) {
+                                val next = grid.toMutableList().also { it[selected] = d }
+                                grid = next
+                                if (SudokuEngine.isSolved(next, size)) onSolved()
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "$d", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        fontSize = 24.sp, color = MidnightArena.Text,
+                    )
+                }
+            }
+            Box(
+                Modifier.weight(1f).height(54.dp).clip(RoundedCornerShape(14.dp))
                     .background(MidnightArena.Card).border(1.dp, MidnightArena.Border, RoundedCornerShape(14.dp))
                     .clickable {
-                        if (selected >= 0) {
-                            grid = grid.toMutableList().also { it[selected] = d }
-                            if (grid == puzzle.solution) onSolved()
-                        }
-                    }, contentAlignment = Alignment.Center) {
-                    Text("$d", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        fontSize = 24.sp, color = MidnightArena.Text)
-                }
+                        if (selected >= 0) grid = grid.toMutableList().also { it[selected] = 0 }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("⌫", fontSize = 20.sp, color = MidnightArena.Rose, fontWeight = FontWeight.Bold)
             }
         }
     }
 }
 
 @Composable
-private fun FlipPlay(def: SeedhiLevelDef, seed: Long, onSolved: () -> Unit) {
-    val game = remember { FlipMatchGame(def.pairs, seed) }
-    var tick by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(false) }
+private fun FlipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: () -> Unit) {
+    val game = remember(def.pairs, seed) { FlipMatchGame(def.pairs, seed) }
+    var tick by remember(seed) { mutableIntStateOf(0) }
+    var busy by remember(seed) { mutableStateOf(false) }
+    var hintedPair by remember(seed) { mutableStateOf<Set<Int>>(emptySet()) }
     val symbols = listOf("π", "★", "◆", "●", "▲", "■", "♥", "♠", "♣", "♦", "✿", "☀")
+
+    LaunchedEffect(hintTick) {
+        if (hintTick > 0) {
+            game.hintPair()?.let { (a, b) ->
+                hintedPair = setOf(a, b)
+            }
+        }
+    }
+
     Column {
         Text("Flip two cards — match all ${def.pairs} pairs.", color = MidnightArena.Muted, fontSize = 13.sp)
         Spacer(Modifier.height(12.dp))
-        key(tick) {
+        key(tick, hintedPair) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (r in 0 until def.rows) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         for (c in 0 until def.cols) {
                             val i = r * def.cols + c
                             val faceUp = game.isFaceUp(i)
-                            Box(Modifier.weight(1f).aspectRatio(0.8f).clip(RoundedCornerShape(14.dp))
-                                .background(if (faceUp) MidnightArena.Violet.copy(alpha = 0.3f) else MidnightArena.Card)
-                                .border(1.dp, if (faceUp) MidnightArena.Violet else MidnightArena.Border, RoundedCornerShape(14.dp))
-                                .clickable(enabled = !busy) {
-                                    val outcome = game.flip(i)
-                                    tick++
-                                    if (game.isWon) onSolved()
-                                    else if (outcome == FlipOutcome.MISMATCH) busy = true
-                                }, contentAlignment = Alignment.Center) {
-                                Text(if (faceUp) symbols[game.deck[i] % symbols.size] else "?",
-                                    fontSize = 28.sp, fontWeight = FontWeight.Bold,
-                                    color = if (faceUp) MidnightArena.Text else MidnightArena.Faint)
+                            val isHinted = i in hintedPair && !game.isMatched(i)
+                            Box(
+                                Modifier.weight(1f).aspectRatio(0.8f).clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        when {
+                                            faceUp -> MidnightArena.Violet.copy(alpha = 0.3f)
+                                            isHinted -> MidnightArena.Lime.copy(alpha = 0.22f)
+                                            else -> MidnightArena.Card
+                                        },
+                                    )
+                                    .border(
+                                        if (isHinted) 2.dp else 1.dp,
+                                        when {
+                                            isHinted -> MidnightArena.Lime
+                                            faceUp -> MidnightArena.Violet
+                                            else -> MidnightArena.Border
+                                        },
+                                        RoundedCornerShape(14.dp),
+                                    )
+                                    .clickable(enabled = !busy) {
+                                        val outcome = game.flip(i)
+                                        if (outcome == FlipOutcome.MATCH || outcome == FlipOutcome.WON) {
+                                            hintedPair = hintedPair.filterNot { game.isMatched(it) }.toSet()
+                                        }
+                                        tick++
+                                        if (game.isWon) onSolved()
+                                        else if (outcome == FlipOutcome.MISMATCH) busy = true
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    if (faceUp || isHinted) symbols[game.deck[i] % symbols.size] else "?",
+                                    fontSize = if (def.cols >= 6) 22.sp else 28.sp, fontWeight = FontWeight.Bold,
+                                    color = when {
+                                        faceUp -> MidnightArena.Text
+                                        isHinted -> MidnightArena.Lime
+                                        else -> MidnightArena.Faint
+                                    },
+                                )
                             }
                         }
                     }
@@ -475,66 +984,196 @@ private fun FlipPlay(def: SeedhiLevelDef, seed: Long, onSolved: () -> Unit) {
         Text("Moves: ${game.moves} · pairs ${game.matchedPairs}/${def.pairs}", color = MidnightArena.Muted)
     }
     LaunchedEffect(busy) {
-        if (busy) { delay(800); game.resolveMismatch(); busy = false; tick++ }
+        if (busy) {
+            delay(def.flipMismatchDelayMs())
+            game.resolveMismatch()
+            busy = false
+            tick++
+        }
     }
 }
 
 @Composable
 internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
+    val todayKey = remember { DateKeys.today() }
     var family by remember { mutableStateOf<DrillFamily?>(null) }
     var difficulty by remember { mutableIntStateOf(1) }
+    var timedMode by remember { mutableStateOf(false) }
     var summary by remember { mutableStateOf<DrillSummary?>(null) }
+    val persistedMsToday = if (settings.drillDate == todayKey) settings.drillMsToday else 0L
+    var localMsToday by remember(persistedMsToday) { mutableLongStateOf(persistedMsToday) }
+    val persistedSamples = remember(settings.drillSamplesEncoded) {
+        DrillSampleCodec.decode(settings.drillSamplesEncoded)
+    }
+    var localSamples by remember(persistedSamples) { mutableStateOf(persistedSamples) }
+    var streakQualifiedByDrill by remember { mutableStateOf(false) }
+
+    val recommendation = remember(localSamples, difficulty) {
+        DrillInsights.recommend(localSamples, currentDifficulty = difficulty)
+    }
+    val statsByFamily = remember(localSamples) {
+        DrillInsights.familyStats(localSamples).associateBy { it.family }
+    }
 
     if (family != null && summary == null) {
-        DrillPlay(family!!, difficulty, settings,
+        val mode = if (timedMode) DrillMode.Timed(DrillConfig.DEFAULT_DURATION_MS)
+        else DrillMode.Count(DrillConfig.DEFAULT_QUESTION_COUNT)
+        DrillPlay(
+            family!!, difficulty, mode, settings,
             onBack = { family = null },
-            onDone = { sum ->
+            onDone = { sum, records, sessionMs ->
                 summary = sum
+                val newSamples = records.map { it.toSample() }
+                localSamples = (localSamples + newSamples).takeLast(com.imkks.pidangal.data.PiPrefs.MAX_STORED_DRILL_SAMPLES)
+                localMsToday += sessionMs
+                val thresholdMs = Streak.DRILL_MINUTES_TO_QUALIFY * 60_000L
+                val qualifies = localMsToday >= thresholdMs
+                streakQualifiedByDrill = qualifies
                 scope.launch {
-                    repo.awardXp("drill:${family!!.name}:${System.currentTimeMillis() / 60000}",
-                        sum.correct * 2, "drill", family!!.name)
-                    repo.qualifyStreak(com.imkks.pidangal.data.DateKeys.today())
+                    val encoded = DrillSampleCodec.encodeAll(newSamples)
+                    val persistedTotal = repo.prefs?.recordDrillProgress(todayKey, sessionMs, encoded) ?: localMsToday
+                    if (sum.correct > 0) {
+                        repo.awardXp(
+                            "drill:${family!!.name}:${System.currentTimeMillis() / 1000}",
+                            sum.correct * 2, "drill", family!!.name,
+                        )
+                    }
+                    if (persistedTotal >= thresholdMs) {
+                        repo.qualifyStreak(todayKey)
+                    }
                 }
-            })
+            },
+        )
         return
     }
 
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
-        contentPadding = PaddingValues(bottom = 24.dp)) {
+    val goalMs = Streak.DRILL_MINUTES_TO_QUALIFY * 60_000L
+    val secToday = (localMsToday / 1000L).toInt()
+    val goalReached = localMsToday >= goalMs
+
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
         item {
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
                 Column {
                     Text("Akhada Drills", fontWeight = FontWeight.Bold, fontSize = 26.sp, color = MidnightArena.Text)
-                    Text("20 questions · +2 XP per correct", color = MidnightArena.Muted, fontSize = 13.sp)
+                    Text("Levels 1–5 · +2 XP per correct · 5 min qualifies streak", color = MidnightArena.Muted, fontSize = 13.sp)
                 }
             }
+            Spacer(Modifier.height(12.dp))
+            GlassCard(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Filled.LocalFireDepartment, null,
+                        tint = if (goalReached) MidnightArena.Lime else MidnightArena.Cyan,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        if (goalReached) "Daily drill streak goal met (${secToday / 60}m ${secToday % 60}s)"
+                        else "Today's drill time: ${secToday / 60}m ${secToday % 60}s / ${Streak.DRILL_MINUTES_TO_QUALIFY}m",
+                        color = if (goalReached) MidnightArena.Lime else MidnightArena.Text,
+                        fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { (localMsToday.toFloat() / goalMs).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
+                    color = if (goalReached) MidnightArena.Lime else MidnightArena.Cyan,
+                    trackColor = MidnightArena.Elevated,
+                )
+            }
             if (summary != null) {
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Lime) {
-                    SectionLabel("Drill complete", color = MidnightArena.Lime)
+                    SectionLabel("Drill complete · Level ${summary!!.difficulty}", color = MidnightArena.Lime)
                     Spacer(Modifier.height(8.dp))
-                    Text("${summary!!.correct}/${summary!!.attempted} correct · best streak ${summary!!.bestStreak}",
-                        fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Text)
-                    Text("Accuracy ${"%.0f".format(summary!!.accuracy * 100)}% · avg ${"%.1f".format(summary!!.avgMs / 1000.0)}s",
-                        color = MidnightArena.Muted)
+                    Text(
+                        "${summary!!.correct}/${summary!!.attempted} correct · best streak ${summary!!.bestStreak}",
+                        fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Text,
+                    )
+                    Text(
+                        "Accuracy ${"%.0f".format(summary!!.accuracy * 100)}% · avg ${"%.1f".format(summary!!.avgMs / 1000.0)}s" +
+                            if (streakQualifiedByDrill) " · Streak qualified!" else "",
+                        color = MidnightArena.Muted,
+                    )
+                }
+            }
+            if (recommendation != null) {
+                Spacer(Modifier.height(14.dp))
+                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Violet) {
+                    SectionLabel("Recommended next drill", color = MidnightArena.Violet)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        recommendation.family.displayName,
+                        fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text,
+                    )
+                    Text(
+                        "${"%.0f".format(recommendation.stats.accuracy * 100)}% accuracy over ${recommendation.stats.count} Qs · try Level ${recommendation.suggestedDifficulty}",
+                        color = MidnightArena.Muted, fontSize = 13.sp,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    PrimaryCta(
+                        text = "Train ${recommendation.family.displayName} · L${recommendation.suggestedDifficulty}",
+                        onClick = {
+                            summary = null
+                            difficulty = recommendation.suggestedDifficulty
+                            family = recommendation.family
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))
-            SectionLabel("Difficulty")
+            SectionLabel("Difficulty (1–5)")
+            Spacer(Modifier.height(8.dp))
+            val labels = listOf("1", "2", "3", "4", "5")
+            val subLabels = listOf("Easy", "Basic", "Med", "Hard", "Max")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (d in 1..5) {
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
+                            .background(if (difficulty == d) MidnightArena.Lime else MidnightArena.Card)
+                            .border(1.dp, MidnightArena.Border, RoundedCornerShape(18.dp))
+                            .clickable { difficulty = d }.padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            labels[d - 1],
+                            color = if (difficulty == d) MidnightArena.OnPrimary else MidnightArena.Text,
+                            fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                        )
+                        Text(
+                            subLabels[d - 1],
+                            color = if (difficulty == d) MidnightArena.OnPrimary else MidnightArena.Muted,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            SectionLabel("Mode")
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (d in 1..3) {
-                    Box(Modifier.weight(1f).clip(RoundedCornerShape(50))
-                        .background(if (difficulty == d) MidnightArena.Lime else MidnightArena.Card)
-                        .border(1.dp, MidnightArena.Border, RoundedCornerShape(50))
-                        .clickable { difficulty = d }.padding(vertical = 11.dp),
-                        contentAlignment = Alignment.Center) {
-                        Text(listOf("Easy", "Medium", "Hard")[d - 1],
-                            color = if (difficulty == d) MidnightArena.OnPrimary else MidnightArena.Muted,
-                            fontWeight = FontWeight.Bold)
+                listOf(false to "20 questions", true to "2 min timed").forEach { (isTimed, label) ->
+                    Box(
+                        Modifier.weight(1f).clip(RoundedCornerShape(50))
+                            .background(if (timedMode == isTimed) MidnightArena.Violet else MidnightArena.Card)
+                            .border(1.dp, MidnightArena.Border, RoundedCornerShape(50))
+                            .clickable { timedMode = isTimed }.padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            color = if (timedMode == isTimed) Color.White else MidnightArena.Muted,
+                            fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        )
                     }
                 }
             }
@@ -543,17 +1182,27 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
             Spacer(Modifier.height(10.dp))
         }
         items(DrillFamily.entries) { fam ->
-            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                onClick = { summary = null; family = fam }) {
+            val famStats = statsByFamily[fam]
+            GlassCard(
+                Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                onClick = { summary = null; family = fam },
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
-                        .background(MidnightArena.Lime.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
+                            .background(MidnightArena.Lime.copy(alpha = 0.12f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(Icons.Filled.FitnessCenter, null, tint = MidnightArena.Lime)
                     }
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(fam.displayName, fontWeight = FontWeight.Bold, color = MidnightArena.Text, fontSize = 17.sp)
-                        Text(fam.description, color = MidnightArena.Muted, fontSize = 13.sp)
+                        Text(
+                            if (famStats != null) "${"%.0f".format(famStats.accuracy * 100)}% over ${famStats.count} Qs · ${fam.description}"
+                            else fam.description,
+                            color = MidnightArena.Muted, fontSize = 13.sp,
+                        )
                     }
                     Icon(Icons.Filled.PlayCircle, null, tint = MidnightArena.Lime)
                 }
@@ -563,66 +1212,147 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
 }
 
 @Composable
-private fun DrillPlay(family: DrillFamily, difficulty: Int, settings: PiSettings,
-    onBack: () -> Unit, onDone: (DrillSummary) -> Unit) {
-    val session = remember { DrillSession(DrillConfig(family, difficulty, DrillMode.Count(20), System.nanoTime())) }
+private fun DrillPlay(
+    family: DrillFamily, difficulty: Int, mode: DrillMode, settings: PiSettings,
+    onBack: () -> Unit, onDone: (DrillSummary, List<DrillAnswerRecord>, Long) -> Unit,
+) {
+    BackHandler(onBack = onBack)
+    val session = remember(family, difficulty, mode) {
+        DrillSession(DrillConfig(family, difficulty, mode, System.nanoTime()))
+    }
     var elapsed by remember { mutableLongStateOf(0L) }
     var input by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
     var wrongTick by remember { mutableIntStateOf(0) }
+    var completed by remember { mutableStateOf(false) }
     val sfx = rememberSfxPlayer(enabled = settings.soundOn)
     val haptics = rememberArenaHaptics(enabled = settings.hapticsOn)
-    LaunchedEffect(Unit) {
+
+    fun finishDrill() {
+        if (completed) return
+        completed = true
+        session.finish(elapsed)
+        onDone(session.summary(), session.answers, elapsed)
+    }
+
+    LaunchedEffect(mode) {
         var last = System.nanoTime()
-        while (true) {
+        while (!completed) {
             delay(50)
             val now = System.nanoTime()
             elapsed += (now - last) / 1_000_000
             last = now
+            if (mode is DrillMode.Timed && elapsed >= mode.durationMs) {
+                finishDrill()
+                break
+            }
         }
     }
+
     val q = session.currentQuestion
+    val needsExplicitSubmit = q.tolerance > 0
+
+    fun submitAnswer(value: Int) {
+        val verdict = session.submit(value, elapsed)
+        if (!verdict.accepted) {
+            if (session.isFinished) finishDrill()
+            return
+        }
+        if (verdict.correct) { sfx.correct(); haptics.correct() }
+        else { wrongTick++; sfx.wrong(); haptics.wrong() }
+        input = ""; tick++
+        if (session.isFinished) finishDrill()
+    }
+
+    val progressFraction = when (mode) {
+        is DrillMode.Count -> session.attemptedCount.toFloat() / mode.questionCount.coerceAtLeast(1)
+        is DrillMode.Timed -> (elapsed.toFloat() / mode.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+    }
+    val subtitle = when (mode) {
+        is DrillMode.Count -> "Question ${session.attemptedCount + 1} of ${mode.questionCount} · L$difficulty · streak ${session.streak}"
+        is DrillMode.Timed -> {
+            val remSec = ((mode.durationMs - elapsed).coerceAtLeast(0L) + 999) / 1000
+            "${remSec / 60}:${"%02d".format(remSec % 60)} left · L$difficulty · ${session.correctCount} right"
+        }
+    }
+
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
             Column(Modifier.weight(1f)) {
                 Text(family.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
-                Text("Question ${session.attemptedCount + 1} of 20 · streak ${session.streak}",
-                    color = MidnightArena.Muted, fontSize = 13.sp)
+                Text(subtitle, color = MidnightArena.Muted, fontSize = 13.sp)
             }
             ComboChip(combo = session.streak)
         }
         Spacer(Modifier.height(10.dp))
-        LinearProgressIndicator(progress = { session.attemptedCount / 20f },
+        LinearProgressIndicator(
+            progress = { progressFraction },
             modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
-            color = MidnightArena.Lime, trackColor = MidnightArena.Elevated)
+            color = MidnightArena.Lime, trackColor = MidnightArena.Elevated,
+        )
         Spacer(Modifier.weight(1f))
         key(tick) {
-            Text(q.text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                fontSize = if (q.text.length > 14) 48.sp else 68.sp, color = MidnightArena.Text,
-                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+            Text(
+                q.text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = if (q.text.length > 22) 38.sp else if (q.text.length > 14) 48.sp else 68.sp,
+                color = MidnightArena.Text,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+            )
         }
         Spacer(Modifier.height(18.dp))
-        Box(Modifier.width(220.dp).height(72.dp).align(Alignment.CenterHorizontally)
-            .clip(RoundedCornerShape(24.dp)).background(MidnightArena.Card)
-            .border(1.5.dp, MidnightArena.Lime.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
-            .shake(wrongTick), contentAlignment = Alignment.Center) {
-            Text(if (input.isEmpty()) " " else input, fontFamily = BarlowCondensed,
-                fontWeight = FontWeight.Bold, fontSize = 42.sp, color = MidnightArena.Text)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(MidnightArena.Card)
+                    .border(1.dp, MidnightArena.Border, RoundedCornerShape(16.dp))
+                    .clickable(role = Role.Button) {
+                        input = if (input.startsWith("-")) input.drop(1) else "-$input"
+                    }
+                    .semantics { contentDescription = "Toggle negative sign" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("−", fontSize = 28.sp, color = MidnightArena.Muted, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(12.dp))
+            Box(
+                Modifier.width(210.dp).height(72.dp)
+                    .clip(RoundedCornerShape(24.dp)).background(MidnightArena.Card)
+                    .border(1.5.dp, MidnightArena.Lime.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
+                    .shake(wrongTick),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (input.isEmpty()) " " else input, fontFamily = BarlowCondensed,
+                    fontWeight = FontWeight.Bold, fontSize = 42.sp, color = MidnightArena.Text,
+                )
+            }
+            Spacer(Modifier.width(64.dp))
+        }
+        if (needsExplicitSubmit) {
+            Spacer(Modifier.height(10.dp))
+            PrimaryCta(
+                text = "Submit estimate",
+                onClick = { input.toIntOrNull()?.let { submitAnswer(it) } },
+                enabled = input.toIntOrNull() != null,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         Spacer(Modifier.weight(1f))
         NumericKeypad(
             onDigit = { d ->
                 input = (input + d).take(7)
-                val v = input.toIntOrNull()
-                if (v != null && (abs(v - q.answer) <= q.tolerance ||
-                        input.removePrefix("-").length >= q.answer.toString().removePrefix("-").length)) {
-                    val verdict = session.submit(v, elapsed)
-                    if (verdict.correct) { sfx.correct(); haptics.correct() }
-                    else { wrongTick++; sfx.wrong(); haptics.wrong() }
-                    input = ""; tick++
-                    if (session.isFinished) onDone(session.summary())
+                if (!needsExplicitSubmit) {
+                    val v = input.toIntOrNull()
+                    val digits = input.removePrefix("-")
+                    val answerDigits = q.answer.toString().removePrefix("-")
+                    if (v != null && (v == q.answer || digits.length >= answerDigits.length)) {
+                        submitAnswer(v)
+                    }
                 }
             },
             onClear = { input = "" }, onBackspace = { input = input.dropLast(1) },

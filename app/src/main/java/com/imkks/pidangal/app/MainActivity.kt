@@ -19,7 +19,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val container = AppContainer(applicationContext)
+        val container = (application as PiDangalApp).container
         setContent { PiDangalRoot(container.repository, container.prefs) }
     }
 }

@@ -105,18 +105,33 @@ class BotSimulator(
      * (`SprintScoring.parMsFor(playerRating)` / `SprintSession.parMs`).
      * Events are in ascending [BotEvent.atMs], all ≤ [durationMs].
      */
-    fun schedule(durationMs: Long, parMs: Long): List<BotEvent> {
+    fun schedule(
+        durationMs: Long,
+        parMs: Long,
+        basePoints: Int = SprintScoring.BASE_POINTS,
+        solveScale: Double = 1.0,
+    ): List<BotEvent> {
         val events = mutableListOf<BotEvent>()
         var atMs = 0L
         var combo = 0
         var total = 0
         while (true) {
-            val solveMs = nextSolveMs()
+            val rawSolveMs = nextSolveMs()
+            val solveMs = (rawSolveMs * solveScale).toLong().coerceIn(MIN_SOLVE_MS, MAX_SOLVE_MS)
             atMs += solveMs
             if (atMs > durationMs) break
             val correct = willAnswerCorrectly()
             combo = if (correct) combo + 1 else 0
-            val points = SprintScoring.pointsFor(correct, solveMs, parMs, combo)
+            val points = if (!correct) {
+                0
+            } else if (basePoints == SprintScoring.BASE_POINTS) {
+                SprintScoring.pointsFor(true, solveMs, parMs, combo)
+            } else {
+                kotlin.math.round(
+                    basePoints * SprintScoring.speedBonus(solveMs, parMs) *
+                        SprintScoring.comboMultiplier(combo),
+                ).toInt()
+            }
             total += points
             events.add(
                 BotEvent(

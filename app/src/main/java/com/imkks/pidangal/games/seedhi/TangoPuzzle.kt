@@ -151,11 +151,11 @@ object TangoSolver {
         constraints: List<TangoConstraint>,
     ): List<List<TangoCell>>? = search(size, givens, constraints, cap = 1).firstOrNull()
 
-    private val patternCache = mutableMapOf<Int, List<Int>>()
+    private val patternCache = java.util.concurrent.ConcurrentHashMap<Int, List<Int>>()
 
     /** All valid row patterns for [size] as bitmasks (bit col set = SUN). */
     internal fun rowPatterns(size: Int): List<Int> =
-        patternCache.getOrPut(size) { buildRowPatterns(size) }
+        patternCache.computeIfAbsent(size) { buildRowPatterns(it) }
 
     private fun buildRowPatterns(size: Int): List<Int> {
         val patterns = mutableListOf<Int>()
@@ -167,7 +167,7 @@ object TangoSolver {
             for (bit in 0..1) {
                 val nextSuns = suns + bit
                 if (nextSuns > size / 2) continue
-                if (col - nextSuns > size / 2) continue // too many moons already
+                if ((col + 1) - nextSuns > size / 2) continue // too many moons already
                 if (col >= 2) {
                     val prev1 = (mask shr (col - 1)) and 1
                     val prev2 = (mask shr (col - 2)) and 1
@@ -294,6 +294,27 @@ object TangoGenerator {
         size <= 4 -> 4
         size <= 6 -> 6
         else -> 8
+    }
+
+    /**
+     * Difficulty-scaled (targetConstraints, targetGivens) for Seedhi clubs
+     * 1..5 and intra-club halves so same-size clubs (e.g. Club 2 vs 3 at 6×6,
+     * Club 4 vs 5 at 8×8) get progressively sparser clues.
+     */
+    fun targetsFor(size: Int, difficulty: Int, secondHalf: Boolean = false): Pair<Int, Int> {
+        val d = difficulty.coerceIn(1, 5)
+        val extraTrim = if (secondHalf) 1 else 0
+        val constraints = when {
+            size <= 4 -> (5 - extraTrim).coerceAtLeast(3)
+            size <= 6 -> (12 - (d - 2).coerceAtLeast(0) * 2 - extraTrim).coerceAtLeast(6)
+            else -> (18 - (d - 4).coerceAtLeast(0) * 3 - extraTrim).coerceAtLeast(10)
+        }
+        val givens = when {
+            size <= 4 -> (4 - extraTrim).coerceAtLeast(2)
+            size <= 6 -> (7 - (d - 2).coerceAtLeast(0) - extraTrim).coerceAtLeast(4)
+            else -> (9 - (d - 4).coerceAtLeast(0) * 2 - extraTrim).coerceAtLeast(5)
+        }
+        return constraints to givens
     }
 
     /**

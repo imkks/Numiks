@@ -404,9 +404,12 @@ object KenKenEngine {
                 sum + blanks <= cage.target && cage.target <= sum + blanks * size
             }
             KenKenOp.MULT -> {
-                val product = filled.fold(1) { acc, v -> acc * v }
-                product <= cage.target && cage.target % product == 0 &&
-                    (blanks > 0 || product == cage.target)
+                val product = filled.fold(1L) { acc, v -> acc * v }
+                if (product > cage.target || cage.target.toLong() % product != 0L) return false
+                if (blanks == 0) return product == cage.target.toLong()
+                var maxProduct = product
+                repeat(blanks) { maxProduct *= size }
+                maxProduct >= cage.target
             }
             KenKenOp.SUB -> when (filled.size) {
                 2 -> kotlin.math.abs(filled[0] - filled[1]) == cage.target

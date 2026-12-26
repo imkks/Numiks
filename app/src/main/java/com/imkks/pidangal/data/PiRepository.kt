@@ -99,6 +99,14 @@ class PiRepository(
     fun recentSessions(limit: Int): Flow<List<GameSession>> = sessionDao.observeRecent(limit)
 
     val sessionCount: Flow<Int> = sessionDao.observeCount()
+    val totalWins: Flow<Int> = sessionDao.observeTotalWins()
+    val totalCorrect: Flow<Int> = sessionDao.observeTotalCorrect()
+    val totalAttempted: Flow<Int> = sessionDao.observeTotalAttempted()
+    val placementWins: Flow<Int> = sessionDao.observePlacementWins()
+
+    fun countByGame(gameType: String): Flow<Int> = sessionDao.observeCountByGame(gameType)
+    fun winsByGame(gameType: String): Flow<Int> = sessionDao.observeWinsByGame(gameType)
+    fun bestCorrect(gameType: String): Flow<Int?> = sessionDao.observeBestCorrect(gameType)
 
     /** Wins in bouts that ended today (local date). */
     val winsToday: Flow<Int>
@@ -163,6 +171,17 @@ class PiRepository(
                 placementGames = 0,
             ),
         )
+        for (scope in RatingScopes.CATEGORIES) {
+            ratingDao.insertIgnore(
+                RatingState(
+                    scope = scope,
+                    value = STARTING_RATING,
+                    gamesPlayed = 0,
+                    placementDone = true,
+                    placementGames = 0,
+                ),
+            )
+        }
         seedhiDao.insertIgnore(
             SeedhiProgress(id = 1, level = 1, puzzleIdx = 0, combo = 0, skipsDate = "", skipsUsed = 0),
         )
@@ -201,8 +220,8 @@ class PiRepository(
     /**
      * Records a finished bout and all its side effects in ONE transaction:
      * session + answers, Pies/XP ledger awards (idempotent by key), the new
-     * rating state, streak qualification for [qualifyStreakDate], and the
-     * per-game "score" personal best.
+     * overall + optional category rating states, streak qualification for
+     * [qualifyStreakDate], and the per-game "score" personal best.
      *
      * Returns false — applying NO side effects — when a session with the same
      * UUID was already recorded, so a retried save can never double-award.
@@ -220,6 +239,7 @@ class PiRepository(
         xpAward: LedgerAward?,
         newRating: RatingState,
         qualifyStreakDate: String?,
+        categoryRating: RatingState? = null,
     ): Boolean = db.withTransaction {
         val rowId = sessionDao.insertIgnore(session)
         if (rowId == -1L) return@withTransaction false
@@ -234,6 +254,9 @@ class PiRepository(
             ledgerDao.insertXpIgnore(xpAward.toXpLedger())
         }
         ratingDao.upsert(newRating)
+        if (categoryRating != null) {
+            ratingDao.upsert(categoryRating)
+        }
 
         if (qualifyStreakDate != null) {
             qualifyStreakDay(qualifyStreakDate)
@@ -257,6 +280,8 @@ class PiRepository(
 
     suspend fun answersList(sessionId: String): List<AnswerRow> =
         answerDao.getBySession(sessionId)
+
+    suspend fun getRating(scope: String): RatingState? = ratingDao.get(scope)
 
     /** Persists a rating state outside a session (e.g. placement bookkeeping). */
     suspend fun saveRating(state: RatingState) = ratingDao.upsert(state)
@@ -368,40 +393,37 @@ class PiRepository(
     }
 
     /**
-     * Bumps the Batch-2 daily quests for one recorded bout: play3 always,
-     * win2 on a win, sprint1500 on a 1500+ Sprint score. Call ONLY after
-     * [recordSession] returned true for that bout — this is not itself
-     * idempotent per session. Domain may instead call [bumpQuestProgress]
-     * directly; do not do both.
+     * Bumps daily quests for one recorded bout: play3 always, win2 on a win.
+     * Legacy sprint1500 rows are still bumped if already present for [date].
+     * Call ONLY after [recordSession] returned true for that bout.
      */
     suspend fun applySessionToQuests(
         date: String,
         isWin: Boolean,
-        isSprintScore1500Plus: Boolean,
+        isSprintScore1500Plus: Boolean = false,
     ) {
         ensureTodayQuests(date)
         bumpQuestProgress(date, DailyQuests.PLAY_3.id, by = 1, target = DailyQuests.PLAY_3.target)
         if (isWin) {
             bumpQuestProgress(date, DailyQuests.WIN_2.id, by = 1, target = DailyQuests.WIN_2.target)
         }
-        if (isSprintScore1500Plus) {
-            bumpQuestProgress(
-                date,
-                DailyQuests.SPRINT_1500.id,
-                by = 1,
-                target = DailyQuests.SPRINT_1500.target,
-            )
+        if (isSprintScore1500Plus && questDao.get(date, DailyQuests.SPRINT_1500.id) != null) {
+            questDao.bump(date, DailyQuests.SPRINT_1500.id, by = 1)
         }
+    }
+
+    /** Bumps today's Pi Seedhi daily quest (`seedhi3`) on each puzzle solve. */
+    suspend fun applySeedhiSolveToQuests(date: String) {
+        ensureTodayQuests(date)
+        bumpQuestProgress(date, DailyQuests.SEEDHI_3.id, by = 1, target = DailyQuests.SEEDHI_3.target)
     }
 
     /**
      * Claims a completed quest: flips claimed atomically and credits
-     * [DailyQuests.REWARD_PIES] Pies under `quest:<date>:<questId>`. When this
-     * claim completes the full daily set, also credits the
-     * [DailyQuests.ALL_BONUS_PIES] bonus under `questbonus:<date>`.
-     * Returns true only for the single successful claim; false when the quest
-     * is incomplete, missing, or already claimed. XP for quests, if wanted,
-     * is awarded by the caller via [awardXp] with its own key.
+     * [DailyQuests.REWARD_PIES] Pies under `quest:<date>:<questId>` and
+     * [com.imkks.pidangal.domain.Economy.QUEST_XP] XP. When this claim
+     * completes the full daily set, also credits [DailyQuests.ALL_BONUS_PIES]
+     * under `quest:<date>:all`.
      */
     suspend fun claimQuest(date: String, questId: String): Boolean = db.withTransaction {
         val row = questDao.get(date, questId) ?: return@withTransaction false
@@ -413,6 +435,15 @@ class PiRepository(
             PiesLedger(
                 idempotencyKey = DailyQuests.piesKey(date, questId),
                 delta = reward,
+                reason = "quest",
+                refId = questId,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+        ledgerDao.insertXpIgnore(
+            XpLedger(
+                idempotencyKey = "quest:xp:$date:$questId",
+                delta = com.imkks.pidangal.domain.Economy.QUEST_XP,
                 reason = "quest",
                 refId = questId,
                 createdAt = System.currentTimeMillis(),
@@ -466,6 +497,34 @@ class PiRepository(
         val state = shieldDao.get() ?: ShieldState(id = 1, count = 0, lastEarnedStreakDay = 0)
         if (state.count <= 0) return@withTransaction false
         shieldDao.upsert(state.copy(count = state.count - 1))
+        streakDao.upsert(StreakDay(date = date, qualified = false, shieldUsed = true))
+        true
+    }
+
+    /**
+     * Repairs a missed [date] (typically yesterday) by spending
+     * [com.imkks.pidangal.domain.Economy.STREAK_REPAIR_COST_PIES] (200 Pies)
+     * atomically and covering [date] so the streak resumes intact.
+     * Idempotent by date key; returns false if already covered or balance is
+     * insufficient.
+     */
+    suspend fun repairStreakWithPies(date: String): Boolean = db.withTransaction {
+        val day = streakDao.get(date)
+        if (day != null && (day.qualified || day.shieldUsed)) return@withTransaction false
+        val cost = com.imkks.pidangal.domain.Economy.STREAK_REPAIR_COST_PIES
+        val key = "streak:repair:$date"
+        if (ledgerDao.piesKeyExists(key)) return@withTransaction false
+        if (ledgerDao.piesBalance() < cost) return@withTransaction false
+        val inserted = ledgerDao.insertPiesIgnore(
+            PiesLedger(
+                idempotencyKey = key,
+                delta = -cost,
+                reason = "streak_repair",
+                refId = date,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+        if (inserted == -1L) return@withTransaction false
         streakDao.upsert(StreakDay(date = date, qualified = false, shieldUsed = true))
         true
     }

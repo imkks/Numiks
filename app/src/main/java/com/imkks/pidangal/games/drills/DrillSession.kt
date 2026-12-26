@@ -341,3 +341,28 @@ object DrillInsights {
         }
     }
 }
+
+/**
+ * Compact, lossless serialization of [DrillSample] lists for DataStore
+ * persistence (`family,correct,ms,parMs`), ignoring malformed entries safely.
+ */
+object DrillSampleCodec {
+    fun encodeOne(sample: DrillSample): String =
+        "${sample.family.name},${if (sample.correct) 1 else 0},${sample.ms.coerceAtLeast(0L)},${sample.parMs.coerceAtLeast(1L)}"
+
+    fun encodeAll(samples: List<DrillSample>): List<String> =
+        samples.map { encodeOne(it) }
+
+    fun decode(encoded: String): List<DrillSample> {
+        if (encoded.isBlank()) return emptyList()
+        return encoded.split(";").mapNotNull { token ->
+            val parts = token.split(",")
+            if (parts.size < 4) return@mapNotNull null
+            val family = DrillFamily.entries.firstOrNull { it.name == parts[0] } ?: return@mapNotNull null
+            val correct = parts[1] == "1"
+            val ms = parts[2].toLongOrNull() ?: return@mapNotNull null
+            val parMs = parts[3].toLongOrNull()?.coerceAtLeast(1L) ?: return@mapNotNull null
+            DrillSample(family = family, correct = correct, ms = ms, parMs = parMs, answered = true)
+        }
+    }
+}

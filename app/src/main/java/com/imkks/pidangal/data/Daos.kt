@@ -68,6 +68,27 @@ interface SessionDao {
     @Query("SELECT COUNT(*) FROM game_session")
     suspend fun count(): Int
 
+    @Query("SELECT COUNT(*) FROM game_session WHERE result = 'WIN'")
+    fun observeTotalWins(): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(correctCount), 0) FROM game_session")
+    fun observeTotalCorrect(): Flow<Int>
+
+    @Query("SELECT COALESCE(SUM(totalCount), 0) FROM game_session")
+    fun observeTotalAttempted(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM game_session WHERE mode = 'placement' AND result = 'WIN'")
+    fun observePlacementWins(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM game_session WHERE gameType = :gameType")
+    fun observeCountByGame(gameType: String): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM game_session WHERE gameType = :gameType AND result = 'WIN'")
+    fun observeWinsByGame(gameType: String): Flow<Int>
+
+    @Query("SELECT MAX(correctCount) FROM game_session WHERE gameType = :gameType")
+    fun observeBestCorrect(gameType: String): Flow<Int?>
+
     /** Wins with endedAt in [fromMs, untilMs). Pass start-of-day bounds for "wins today". */
     @Query(
         "SELECT COUNT(*) FROM game_session " +

@@ -34,6 +34,9 @@ data class PiSettings(
     val soundOn: Boolean = true,
     val hapticsOn: Boolean = true,
     val reducedMotion: Boolean = false,
+    val drillDate: String = "",
+    val drillMsToday: Long = 0L,
+    val drillSamplesEncoded: String = "",
 )
 
 class PiPrefs(context: Context) {
@@ -54,6 +57,9 @@ class PiPrefs(context: Context) {
             soundOn = prefs[Keys.SOUND_ON] ?: true,
             hapticsOn = prefs[Keys.HAPTICS_ON] ?: true,
             reducedMotion = prefs[Keys.REDUCED_MOTION] ?: false,
+            drillDate = prefs[Keys.DRILL_DATE] ?: "",
+            drillMsToday = prefs[Keys.DRILL_MS_TODAY] ?: 0L,
+            drillSamplesEncoded = prefs[Keys.DRILL_SAMPLES] ?: "",
         )
     }
 
@@ -79,6 +85,30 @@ class PiPrefs(context: Context) {
 
     suspend fun setReducedMotion(on: Boolean) = edit { it[Keys.REDUCED_MOTION] = on }
 
+    /**
+     * Atomically accumulates today's drill duration (resetting when [date] rolls over)
+     * and appends encoded drill samples (ring-buffered to [MAX_STORED_DRILL_SAMPLES]).
+     * Returns the updated total drill milliseconds for [date].
+     */
+    suspend fun recordDrillProgress(date: String, durationMs: Long, newEncodedSamples: List<String>): Long {
+        var totalMs = 0L
+        edit { prefs ->
+            val prevDate = prefs[Keys.DRILL_DATE] ?: ""
+            val prevMs = if (prevDate == date) (prefs[Keys.DRILL_MS_TODAY] ?: 0L) else 0L
+            totalMs = prevMs + durationMs.coerceAtLeast(0L)
+            prefs[Keys.DRILL_DATE] = date
+            prefs[Keys.DRILL_MS_TODAY] = totalMs
+            if (newEncodedSamples.isNotEmpty()) {
+                val existing = (prefs[Keys.DRILL_SAMPLES] ?: "")
+                    .split(";")
+                    .filter { it.isNotBlank() }
+                val merged = (existing + newEncodedSamples).takeLast(MAX_STORED_DRILL_SAMPLES)
+                prefs[Keys.DRILL_SAMPLES] = merged.joinToString(";")
+            }
+        }
+        return totalMs
+    }
+
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         store.edit(block)
     }
@@ -91,9 +121,13 @@ class PiPrefs(context: Context) {
         val SOUND_ON = booleanPreferencesKey("sound_on")
         val HAPTICS_ON = booleanPreferencesKey("haptics_on")
         val REDUCED_MOTION = booleanPreferencesKey("reduced_motion")
+        val DRILL_DATE = stringPreferencesKey("drill_date")
+        val DRILL_MS_TODAY = androidx.datastore.preferences.core.longPreferencesKey("drill_ms_today")
+        val DRILL_SAMPLES = stringPreferencesKey("drill_samples")
     }
 
     companion object {
         const val DEFAULT_DAILY_GOAL_MIN = 10
+        const val MAX_STORED_DRILL_SAMPLES = 250
     }
 }

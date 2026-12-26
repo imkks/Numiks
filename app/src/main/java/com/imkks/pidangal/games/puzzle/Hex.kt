@@ -208,7 +208,7 @@ object HexEngine {
             }
         }
         while (queue.isNotEmpty()) {
-            val (cost, cell) = queue.poll()
+            val (cost, cell) = queue.poll() ?: break
             if (cost != dist[cell]) continue
             for (next in neighbours(size, cell)) {
                 if (cells[next] == blocked) continue

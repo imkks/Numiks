@@ -2,8 +2,9 @@ package com.imkks.pidangal.games.puzzle
 
 import kotlin.random.Random
 
-/** Board shapes: 6×6 uses 2×3 boxes, 9×9 uses 3×3 boxes (plan §4.2). */
+/** Board shapes: 4×4 uses 2×2 boxes (Seedhi Club 1), 6×6 uses 2×3, 9×9 uses 3×3 (plan §4.2). */
 enum class SudokuSize(val size: Int, val boxRows: Int, val boxCols: Int) {
+    FOUR(4, 2, 2),
     SIX(6, 2, 3),
     NINE(9, 3, 3),
 }
@@ -14,14 +15,18 @@ enum class SudokuSize(val size: Int, val boxRows: Int, val boxCols: Int) {
  * solution stays unique and may land a few givens above target on hard
  * draws rather than ever serving a non-unique puzzle.
  */
-enum class SudokuDifficulty(val givens6: Int, val givens9: Int) {
-    EASY(24, 44),
-    MEDIUM(19, 35),
-    HARD(15, 29),
-    EXPERT(12, 25),
+enum class SudokuDifficulty(val givens4: Int, val givens6: Int, val givens9: Int) {
+    EASY(10, 24, 44),
+    MEDIUM(8, 19, 35),
+    HARD(6, 15, 29),
+    EXPERT(5, 12, 25),
     ;
 
-    fun targetGivens(size: SudokuSize): Int = if (size == SudokuSize.SIX) givens6 else givens9
+    fun targetGivens(size: SudokuSize): Int = when (size) {
+        SudokuSize.FOUR -> givens4
+        SudokuSize.SIX -> givens6
+        SudokuSize.NINE -> givens9
+    }
 }
 
 /**
