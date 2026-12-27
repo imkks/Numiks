@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.imkks.pidangal.domain.BoutDifficulty
 import java.io.IOException
@@ -46,6 +47,12 @@ data class PiSettings(
     val boutDifficulty: BoutDifficulty? = null,
     /** First-play local date `yyyy-MM-dd`; "" = not recorded yet. */
     val firstPlayDate: String = "",
+    /**
+     * Game / Seedhi puzzle ids whose visual how-to-play the player has
+     * already seen (first-play auto-show). Empty = show it once per game;
+     * replay from a "?" button is never gated by this.
+     */
+    val seenHowTo: Set<String> = emptySet(),
 )
 
 class PiPrefs(context: Context) {
@@ -74,6 +81,7 @@ class PiPrefs(context: Context) {
             boutDifficulty = BoutDifficulty.entries
                 .firstOrNull { it.name == prefs[Keys.BOUT_DIFFICULTY] },
             firstPlayDate = prefs[Keys.FIRST_PLAY_DATE] ?: "",
+            seenHowTo = prefs[Keys.SEEN_HOW_TO] ?: emptySet(),
         )
     }
 
@@ -87,6 +95,9 @@ class PiPrefs(context: Context) {
 
     /** Chosen bout difficulty; null until the player picks one explicitly. */
     val boutDifficulty: Flow<BoutDifficulty?> = settings.map { it.boutDifficulty }
+
+    /** Ids whose how-to-play has been seen (see [PiSettings.seenHowTo]). */
+    val seenHowTo: Flow<Set<String>> = settings.map { it.seenHowTo }
 
     /** First-play local date `yyyy-MM-dd`; null until first recorded. */
     val firstPlayDate: Flow<String?> =
@@ -105,6 +116,11 @@ class PiPrefs(context: Context) {
     suspend fun setHapticsOn(on: Boolean) = edit { it[Keys.HAPTICS_ON] = on }
 
     suspend fun setReducedMotion(on: Boolean) = edit { it[Keys.REDUCED_MOTION] = on }
+
+    /** Marks [game]'s how-to-play as seen. Additive and idempotent. */
+    suspend fun setHowToSeen(game: String) = edit { prefs ->
+        prefs[Keys.SEEN_HOW_TO] = withHowToSeen(prefs[Keys.SEEN_HOW_TO] ?: emptySet(), game)
+    }
 
     suspend fun setBoutDifficulty(difficulty: BoutDifficulty) =
         edit { it[Keys.BOUT_DIFFICULTY] = difficulty.name }
@@ -169,6 +185,7 @@ class PiPrefs(context: Context) {
         val DRILL_SAMPLES = stringPreferencesKey("drill_samples")
         val BOUT_DIFFICULTY = stringPreferencesKey("bout_difficulty")
         val FIRST_PLAY_DATE = stringPreferencesKey("first_play_date")
+        val SEEN_HOW_TO = stringSetPreferencesKey("seen_how_to")
     }
 
     companion object {
@@ -176,3 +193,6 @@ class PiPrefs(context: Context) {
         const val MAX_STORED_DRILL_SAMPLES = 250
     }
 }
+
+/** Pure reducer for [PiSettings.seenHowTo]: adds [game], never removes. */
+internal fun withHowToSeen(seen: Set<String>, game: String): Set<String> = seen + game

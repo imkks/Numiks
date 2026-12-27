@@ -13,8 +13,8 @@ android {
         applicationId = "com.imkks.pidangal"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 7
+        versionName = "1.4.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // Release signing: credentials come from the environment or a

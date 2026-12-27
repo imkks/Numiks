@@ -16,6 +16,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.imkks.pidangal.data.*
 import com.imkks.pidangal.design.ArenaBackground
 import com.imkks.pidangal.design.PiDangalTheme
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.PresetSample
 import com.imkks.pidangal.games.bots.BotProfile
 import kotlinx.coroutines.runBlocking
@@ -89,7 +90,7 @@ class ScreenshotTest {
     @Test fun welcome() = shot("01-welcome") { WelcomeScreen({}, {}) }
     @Test fun setup() = shot("02-setup") { SetupScreen({}, { _, _, _ -> }, { _, _, _ -> }) }
     @Test fun home() = shot("03-home") { homeContent() }
-    @Test fun arena() = shot("04-arena") { homeContent(LazyListState(firstVisibleItemIndex = 1)) }
+    @Test fun arena() = shot("04-games") { GamesScreen(onGame = {}) }
     @Test fun botPicker() = shot("05-bot-picker") { SprintDetailScreen(1742, sessions, {}, {}) }
     @Test fun sprint() = shot("06-sprint-game") {
         GameScreen(5, false, 1742, 5, 40, PiSettings(), {}, {}, freezeClock = true)
@@ -123,10 +124,62 @@ class ScreenshotTest {
             listOf(Badge("band:Amateur", 1), Badge("first-win", 2), Badge("streak-7", 3)),
             PiSettings(), {}, {}, {})
     }
+    @Test fun gamesTab() = shot("16-games-tab") {
+        GamesScreen(difficulty = BoutDifficulty.EASY, onGame = {})
+    }
+    @Test fun homeRail() = shot("17-home-rail") { homeContent() }
     @Test fun settings() = shot("15-settings") {
         ProfileScreen("Aarav", 1742, 340, 4820, 12, 1, sessions,
             listOf(Badge("band:Amateur", 1)), PiSettings(), {}, {}, {},
             backupStatus = "Backup saved. Keep it somewhere safe.",
             listState = LazyListState(firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = 2300))
+    }
+
+    @Test fun howToAnzan() = shot("18-howto-anzan") {
+        Box(Modifier.size(411.dp, 891.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            HowToSheetContent("Flash Anzan", howToCaptions("flash_anzan"), "flash_anzan", {}, {}, "START") { step, progress, mod ->
+                MathHowToScene("flash_anzan", step, progress, mod)
+            }
+        }
+    }
+    @Test fun howToKenKen() = shot("19-howto-kenken") {
+        Box(Modifier.size(411.dp, 891.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            HowToSheetContent("KenKen", howToCaptions("kenken"), "kenken", {}, {}, "FIGHT") { step, progress, mod ->
+                PuzzleHowToScene("kenken", step, progress, mod)
+            }
+        }
+    }
+    @Test fun howToHex() = shot("20-howto-hex") {
+        Box(Modifier.size(411.dp, 891.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            HowToSheetContent("Hex", howToCaptions("hex"), "hex", {}, {}, "FIGHT") { step, progress, mod ->
+                PuzzleHowToScene("hex", step, progress, mod)
+            }
+        }
+    }
+    @Test fun detailPractice() = shot("22-detail-practice") {
+        GameDetailScreen("kenken", 1742, sessions, {}, {},
+            difficulty = BoutDifficulty.EASY, seenHowTo = setOf("kenken"))
+    }
+    @Test fun practiceSprint() = shot("23-practice-sprint") {
+        PracticeMathScreen("sprint", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceKenKen() = shot("24-practice-kenken") {
+        PracticePuzzleScreen("kenken", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceHex() = shot("25-practice-hex") {
+        PracticePuzzleScreen("hex", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceSummary() = shot("26-practice-summary") {
+        val session = PracticeSession().apply {
+            repeat(8) { record(true) }; repeat(2) { record(false) }
+        }
+        PracticeSummary("Sprint", session, {}, {}, {})
+    }
+    @Test fun howToPinball() = shot("21-howto-pinball") {
+        Box(Modifier.size(411.dp, 891.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            HowToSheetContent("Pinball Recall", howToCaptions("pinball_recall"), "pinball_recall", {}, null, "FIGHT") { step, progress, mod ->
+                PuzzleHowToScene("pinball_recall", step, progress, mod)
+            }
+        }
     }
 }

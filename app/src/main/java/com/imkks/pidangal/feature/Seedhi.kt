@@ -57,7 +57,18 @@ internal fun SeedhiState.toProgress() = SeedhiProgress(
 )
 
 @Composable
-internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: Int, settings: PiSettings) {
+internal fun SeedhiScreen(
+    repo: PiRepository,
+    progress: SeedhiProgress?,
+    pies: Int,
+    settings: PiSettings,
+    seenHowTo: Set<String> = emptySet(),
+    onHowToSeen: (String) -> Unit = {},
+    // Solo practice entry (lane 3): type id is queens/tango/zip/
+    // sudoku_mini/flip_match. Practice never touches ladder progress,
+    // hints or Pies — it only fires this callback; Root owns routing.
+    onPracticeType: (String) -> Unit = {},
+) {
     val scope = rememberCoroutineScope()
     var playing by remember { mutableStateOf(false) }
     var drills by remember { mutableStateOf(false) }
@@ -75,6 +86,53 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
     val def = SeedhiLadder.levelDef(state.level)
     val today = LocalDate.now()
 
+    // How-to: auto-show once per puzzle type before its first play; the
+    // "?" buttons replay it any time. Locally-seen mirrors the callback so
+    // the sheet never re-shows while the persisted set catches up.
+    var locallySeenHowTo by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var manualHowTo by remember { mutableStateOf<SeedhiPuzzleType?>(null) }
+    var autoHowTo by remember { mutableStateOf(false) }
+    val seenHowToEffective = seenHowTo + locallySeenHowTo
+    fun markHowToSeen(type: SeedhiPuzzleType) {
+        val id = seedhiHowToId(type)
+        if (id !in locallySeenHowTo) locallySeenHowTo = locallySeenHowTo + id
+        onHowToSeen(id)
+    }
+    fun startPlay() {
+        message = ""
+        completion = null
+        lastSkip = null
+        playing = true
+    }
+    // Dialogs are emitted before the early returns below so the "?" sheet
+    // also opens over the in-puzzle and replay screens.
+    val manualType = manualHowTo
+    if (manualType != null) {
+        SeedhiHowToSheet(
+            type = seedhiHowToId(manualType),
+            typeName = manualType.displayName,
+            onDismiss = { markHowToSeen(manualType); manualHowTo = null },
+            onPractice = {
+                markHowToSeen(manualType); manualHowTo = null
+                onPracticeType(seedhiHowToId(manualType))
+            },
+        )
+    }
+    if (autoHowTo) {
+        // Skip (X / backdrop) and PLAY both mark seen and proceed: the
+        // sheet teaches, it never blocks.
+        SeedhiHowToSheet(
+            type = seedhiHowToId(def.type),
+            typeName = def.type.displayName,
+            onDismiss = { markHowToSeen(def.type); autoHowTo = false; startPlay() },
+            onStart = { markHowToSeen(def.type); autoHowTo = false; startPlay() },
+            onPractice = {
+                markHowToSeen(def.type); autoHowTo = false
+                onPracticeType(seedhiHowToId(def.type))
+            },
+        )
+    }
+
     if (drills) {
         DrillsScreen(repo, settings, onBack = { drills = false })
         return
@@ -85,6 +143,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
             def = activeReplay,
             puzzleIdx = replayPuzzleIdx,
             onBack = { replayDef = null },
+            onHowTo = { manualHowTo = activeReplay.type },
             onSolved = {
                 if (replayPuzzleIdx + 1 >= activeReplay.puzzles) {
                     message = "Level ${activeReplay.level} replayed ✓"
@@ -100,6 +159,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
         SeedhiPlay(
             state = state, pies = localPies, settings = settings,
             onBack = { playing = false },
+            onHowTo = { manualHowTo = def.type },
             onSolved = {
                 val res = SeedhiLadder.onSolve(state, today)
                 localState = res.state
@@ -310,6 +370,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                         )
                         DifficultyDots(level = def.difficulty, modifier = Modifier.height(16.dp))
                     }
+                    SeedhiHowToButton(def.type.displayName) { manualHowTo = def.type }
                 }
                 Spacer(Modifier.height(12.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -358,7 +419,22 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                 }
                 Spacer(Modifier.height(18.dp))
                 PrimaryCta(
-                    "Play", onClick = { message = ""; completion = null; lastSkip = null; playing = true },
+                    "Play",
+                    onClick = {
+                        // First play of a type: teach first, then play.
+                        // Replays of finished levels are never gated.
+                        if (seedhiHowToId(def.type) !in seenHowToEffective) {
+                            autoHowTo = true
+                        } else {
+                            startPlay()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                SecondaryCta(
+                    "Practice · free",
+                    onClick = { onPracticeType(seedhiHowToId(def.type)) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -434,6 +510,61 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
         }
         item {
             Spacer(Modifier.height(20.dp))
+            // Free solo practice for every type, any time. Fires only the
+            // callback — no ladder progress, hints or Pies are touched.
+            GlassCard(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Glyph(kind = GlyphKind.TARGET, modifier = Modifier.size(36.dp), tint = MidnightArena.Cyan)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Practice", fontFamily = BarlowCondensed,
+                            fontWeight = FontWeight.Bold, fontSize = 24.sp,
+                            color = MidnightArena.Text,
+                        )
+                        Text(
+                            "Solo · free hints · no ladder",
+                            color = MidnightArena.Muted, fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    IconNumber(GlyphKind.STAR, "FREE", tint = MidnightArena.Lime, fontSize = 17.sp)
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    SeedhiPuzzleType.entries.forEach { type ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.weight(1f)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MidnightArena.Card)
+                                .border(1.dp, MidnightArena.Border, RoundedCornerShape(16.dp))
+                                .clickable(role = Role.Button) {
+                                    onPracticeType(seedhiHowToId(type))
+                                }
+                                .semantics {
+                                    contentDescription = "Practice ${type.displayName}, free"
+                                }
+                                .padding(vertical = 10.dp, horizontal = 2.dp),
+                        ) {
+                            GameMotif(gameId = seedhiMotifId(type), modifier = Modifier.size(44.dp))
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                when (type) {
+                                    SeedhiPuzzleType.QUEENS -> "Queens"
+                                    SeedhiPuzzleType.TANGO -> "Tango"
+                                    SeedhiPuzzleType.ZIP -> "Zip"
+                                    SeedhiPuzzleType.SUDOKU_MINI -> "Sudoku"
+                                    SeedhiPuzzleType.FLIP_MATCH -> "Flip"
+                                },
+                                color = MidnightArena.Text, fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
             GlassCard(Modifier.fillMaxWidth(), onClick = { drills = true }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(52.dp), tint = MidnightArena.Lime)
@@ -461,7 +592,8 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
 @Composable
 private fun SeedhiPlay(
     state: SeedhiState, pies: Int, settings: PiSettings,
-    onBack: () -> Unit, onSolved: () -> Unit, onSkip: () -> Unit, onHint: () -> Boolean,
+    onBack: () -> Unit, onHowTo: () -> Unit,
+    onSolved: () -> Unit, onSkip: () -> Unit, onHint: () -> Boolean,
 ) {
     BackHandler(onBack = onBack)
     val def = SeedhiLadder.levelDef(state.level)
@@ -481,6 +613,8 @@ private fun SeedhiPlay(
                     color = MidnightArena.Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 )
             }
+            SeedhiHowToButton(def.type.displayName, onHowTo)
+            Spacer(Modifier.width(10.dp))
             IconNumber(GlyphKind.COIN, "$pies", tint = MidnightArena.Gold, fontSize = 19.sp)
         }
         Spacer(Modifier.height(8.dp))
@@ -530,6 +664,7 @@ private fun SeedhiReplayPlay(
     def: SeedhiLevelDef,
     puzzleIdx: Int,
     onBack: () -> Unit,
+    onHowTo: () -> Unit,
     onSolved: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
@@ -548,6 +683,7 @@ private fun SeedhiReplayPlay(
                     color = MidnightArena.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 )
             }
+            SeedhiHowToButton(def.type.displayName, onHowTo)
         }
         Spacer(Modifier.height(8.dp))
         RuleSteps(seedhiRuleSteps(def.type))
@@ -1539,6 +1675,33 @@ private data class SeedhiCompletion(
     val levelCompleted: Boolean,
     val clubCompleted: Boolean,
 )
+
+/** How-to scene / seen-set id for a Seedhi puzzle type (HowToPlay.kt). */
+private fun seedhiHowToId(type: SeedhiPuzzleType): String = when (type) {
+    SeedhiPuzzleType.QUEENS -> "queens"
+    SeedhiPuzzleType.TANGO -> "tango"
+    SeedhiPuzzleType.ZIP -> "zip"
+    SeedhiPuzzleType.SUDOKU_MINI -> "sudoku_mini"
+    SeedhiPuzzleType.FLIP_MATCH -> "flip_match"
+}
+
+/** Round "?" that opens the visual how-to for the current puzzle type. */
+@Composable
+private fun SeedhiHowToButton(typeName: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(40.dp).clip(CircleShape)
+            .background(MidnightArena.Card)
+            .border(1.dp, MidnightArena.Violet.copy(alpha = 0.65f), CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "How to play $typeName" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "?", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+            fontSize = 24.sp, color = MidnightArena.Violet,
+        )
+    }
+}
 
 /**
  * Seedhi types have no arena motif of their own; map each to the closest
