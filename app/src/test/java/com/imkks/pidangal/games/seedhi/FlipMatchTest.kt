@@ -103,8 +103,8 @@ class FlipMatchTest {
 
     @Test
     fun `level factory uses ladder grid`() {
-        val def = SeedhiLadder.levelDef(5) // club 1 Flip Match, 3x4
-        val game = FlipMatchGame.forLevel(def, SeedhiLadder.puzzleSeed(5, 0))
+        val def = SeedhiLadder.levelDef(1) // club 1 opens with Flip Match, 3x4
+        val game = FlipMatchGame.forLevel(def, SeedhiLadder.puzzleSeed(1, 0))
         assertEquals(6, game.pairs)
         assertEquals(12, game.cardCount)
     }

@@ -20,6 +20,16 @@ object BlitzScoring {
     /** Ability base points (plan §4.2). */
     const val ABILITY_BASE_POINTS = 120
 
+    /**
+     * Ability bot solve-time scale vs its Sprint median (row 6:
+     * 1.45 → 1.8). Ability presets legitimately take longer than Sprint
+     * questions for the player; the bot's pace must carry the same cost
+     * instead of answering HCF/root questions at Sprint speed. Pass as
+     * `solveScale` to `BotSimulator.schedule` with
+     * `AbilityPar.botParMsFor(contentRating)` as the par.
+     */
+    const val ABILITY_BOT_SOLVE_SCALE = 1.8
+
     /** Fastest Finger base points (plan §4.2). */
     const val FASTEST_FINGER_BASE_POINTS = 100
 

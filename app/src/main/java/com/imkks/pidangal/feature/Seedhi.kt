@@ -21,6 +21,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected as semanticsSelected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -31,6 +32,7 @@ import com.imkks.pidangal.data.PiRepository
 import com.imkks.pidangal.data.PiSettings
 import com.imkks.pidangal.data.SeedhiProgress
 import com.imkks.pidangal.design.*
+import com.imkks.pidangal.domain.Economy
 import com.imkks.pidangal.domain.Streak
 import com.imkks.pidangal.games.drills.*
 import com.imkks.pidangal.games.puzzle.SudokuEngine
@@ -65,6 +67,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
     var replayDef by remember { mutableStateOf<SeedhiLevelDef?>(null) }
     var replayPuzzleIdx by remember { mutableIntStateOf(0) }
     var showAllCompleted by remember { mutableStateOf(false) }
+    var completion by remember { mutableStateOf<SeedhiCompletion?>(null) }
     val persistedState = (progress ?: SeedhiProgress(level = 1, puzzleIdx = 0, combo = 0, skipsDate = "", skipsUsed = 0)).toState()
     var localState by remember(persistedState) { mutableStateOf(persistedState) }
     var localPies by remember(pies) { mutableIntStateOf(pies) }
@@ -83,8 +86,8 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
             puzzleIdx = replayPuzzleIdx,
             onBack = { replayDef = null },
             onSolved = {
-                if (replayPuzzleIdx + 1 >= SeedhiLadder.PUZZLES_PER_LEVEL) {
-                    message = "Replayed Level ${activeReplay.level} (${activeReplay.type.displayName}) — practice complete!"
+                if (replayPuzzleIdx + 1 >= activeReplay.puzzles) {
+                    message = "Level ${activeReplay.level} replayed ✓"
                     replayDef = null
                 } else {
                     replayPuzzleIdx++
@@ -105,15 +108,28 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                     val todayKey = DateKeys.today()
                     repo.updateSeedhi(res.state.toProgress())
                     repo.awardXp(res.xpKey, res.xpAwarded, "seedhi", null)
+                    // Row 20: Club 1 solves pay Pies so hints/skips are
+                    // affordable in week one. Stable per-puzzle key; the
+                    // repository returns 0 if already paid.
+                    if (def.club == 1) {
+                        val earned = repo.awardSeedhiClub1SolvePies(
+                            "seedhi:club1:${state.level}:${state.puzzleIdx}",
+                        )
+                        if (earned > 0) {
+                            localPies += earned
+                            completion = completion?.copy(pies = completion!!.pies + earned)
+                        }
+                    }
                     if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
                     repo.applySeedhiSolveToQuests(todayKey)
                     if (res.levelCompleted) repo.qualifyStreak(todayKey)
                 }
-                message = buildString {
-                    append("+${res.xpAwarded} XP")
-                    if (res.levelCompleted) append(" · Level ${state.level} clear!")
-                    if (res.clubCompleted) append(" · Club complete +${res.piesAwarded} Pies!")
-                }
+                completion = SeedhiCompletion(
+                    xp = res.xpAwarded, pies = res.piesAwarded,
+                    level = state.level, levelCompleted = res.levelCompleted,
+                    clubCompleted = res.clubCompleted,
+                )
+                message = ""
                 playing = false
             },
             onSkip = {
@@ -129,10 +145,10 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                         repo.updateSeedhi(res.state.toProgress())
                         if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
                     }
-                    message = if (res.freeSkip) "Skipped (free)" else "Skipped (−${res.piesSpent} Pies)"
+                    message = if (res.freeSkip) "Skipped · free" else "Skipped · −${res.piesSpent} Pies"
                     playing = false
                 } else {
-                    message = "Not enough Pies to skip"
+                    message = "Not enough Pies"
                 }
             },
             onHint = {
@@ -150,7 +166,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                     }
                     true
                 } else {
-                    message = "Not enough Pies for a hint"
+                    message = "Not enough Pies"
                     false
                 }
             },
@@ -169,27 +185,86 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
     ) {
         item {
             Spacer(Modifier.height(24.dp))
-            SectionLabel("Pi Seedhi", color = MidnightArena.Violet)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Seedhi chadho.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                fontSize = 44.sp, color = MidnightArena.Text,
-            )
-            Spacer(Modifier.height(6.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { StatChip("Club ${def.club}", icon = Icons.Filled.EmojiEvents, tint = MidnightArena.Violet) }
-                item {
-                    StatChip(
-                        if (liveCombo > 0) "Combo $liveCombo · ×$liveMult" else "Combo ×1",
-                        icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime,
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Glyph(kind = GlyphKind.PATH, modifier = Modifier.size(44.dp), tint = MidnightArena.Violet)
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    SectionLabel("Pi Seedhi", color = MidnightArena.Violet)
+                    Text(
+                        "Seedhi chadho.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        fontSize = 40.sp, color = MidnightArena.Text,
                     )
                 }
-                item { PiesChip(localPies) }
+            }
+            Spacer(Modifier.height(10.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                item { IconNumber(GlyphKind.TROPHY, "Club ${def.club}", tint = MidnightArena.Violet, fontSize = 19.sp) }
                 item {
-                    StatChip(
-                        "${SeedhiLadder.freeSkipsRemaining(state, today)} free skips",
-                        icon = Icons.Filled.SkipNext, tint = MidnightArena.Cyan,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ComboFlame(combo = liveCombo, modifier = Modifier.height(30.dp))
+                        if (liveCombo > 0) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "×$liveMult", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                                fontSize = 19.sp, color = MidnightArena.Lime,
+                            )
+                        }
+                    }
+                }
+                item { IconNumber(GlyphKind.COIN, "$localPies", tint = MidnightArena.Gold, fontSize = 19.sp) }
+                item {
+                    IconNumber(
+                        GlyphKind.BOLT, "${SeedhiLadder.freeSkipsRemaining(state, today)} free",
+                        tint = MidnightArena.Cyan, fontSize = 19.sp,
                     )
+                }
+            }
+            val doneCard = completion
+            if (doneCard != null) {
+                Spacer(Modifier.height(14.dp))
+                GlassCard(Modifier.fillMaxWidth(), cornerRadius = 28.dp, borderColor = MidnightArena.Lime) {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        VictoryBurst(
+                            modifier = Modifier.size(120.dp),
+                            animate = !LocalReducedMotion.current, victory = true,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            // Stars mark completion depth, not a performance grade:
+                            // puzzle = 1, level clear = 2, club complete = 3.
+                            val stars = when {
+                                doneCard.clubCompleted -> 3
+                                doneCard.levelCompleted -> 2
+                                else -> 1
+                            }
+                            repeat(3) { i ->
+                                Glyph(
+                                    kind = GlyphKind.STAR, modifier = Modifier.size(34.dp),
+                                    tint = if (i < stars) MidnightArena.Gold else MidnightArena.Faint,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        when {
+                            doneCard.clubCompleted -> "Club complete!"
+                            doneCard.levelCompleted -> "Level ${doneCard.level} clear!"
+                            else -> "Solved!"
+                        },
+                        fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 32.sp,
+                        color = MidnightArena.Text, textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        IconNumber(GlyphKind.BOLT, "+${doneCard.xp} XP", tint = MidnightArena.Lime, fontSize = 20.sp)
+                        if (doneCard.pies > 0) {
+                            Spacer(Modifier.width(20.dp))
+                            IconNumber(GlyphKind.COIN, "+${doneCard.pies}", tint = MidnightArena.Gold, fontSize = 20.sp)
+                        }
+                    }
                 }
             }
             if (message.isNotEmpty()) {
@@ -213,7 +288,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                                         repo.awardPies(refundKey, undoable.piesSpent, "seedhi_skip_undo", null)
                                     }
                                 }
-                                message = if (undoable.piesSpent > 0) "Skip undone (+${undoable.piesSpent} Pies refunded)"
+                                message = if (undoable.piesSpent > 0) "Skip undone · +${undoable.piesSpent} Pies"
                                 else "Skip undone"
                             },
                         ) {
@@ -224,24 +299,54 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
             }
             Spacer(Modifier.height(18.dp))
             GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp, borderColor = MidnightArena.Violet) {
-                SectionLabel(
-                    "Level ${state.level} · Puzzle ${state.puzzleIdx + 1} of ${SeedhiLadder.PUZZLES_PER_LEVEL}",
-                    color = MidnightArena.Violet,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    def.type.displayName, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                    fontSize = 44.sp, color = MidnightArena.Text,
-                )
-                Text(
-                    "${def.rows}×${def.cols} · difficulty ${def.difficulty}" +
-                        (if (def.isSecondHalf) " (harder)" else "") +
-                        if (def.isClubFinale) " · club finale — 75 Pies" else "",
-                    color = MidnightArena.Muted,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    GameMotif(gameId = seedhiMotifId(def.type), modifier = Modifier.size(84.dp))
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        SectionLabel("Level ${state.level}", color = MidnightArena.Violet)
+                        Text(
+                            def.type.displayName, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                            fontSize = 40.sp, color = MidnightArena.Text,
+                        )
+                        DifficultyDots(level = def.difficulty, modifier = Modifier.height(16.dp))
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    item {
+                        IconNumber(
+                            GlyphKind.TARGET,
+                            "${(state.puzzleIdx + 1).coerceAtMost(def.puzzles)}/${def.puzzles} puzzles",
+                            tint = MidnightArena.Text, fontSize = 18.sp,
+                        )
+                    }
+                    item { IconNumber(GlyphKind.PATH, "${def.rows}×${def.cols}", tint = MidnightArena.Muted, fontSize = 18.sp) }
+                    if (def.isClubFinale) {
+                        item {
+                            IconNumber(
+                                GlyphKind.COIN, "+${Economy.SEEDHI_CLUB_COMPLETE_PIES}",
+                                tint = MidnightArena.Gold, fontSize = 18.sp,
+                            )
+                        }
+                    }
+                    if (def.club == 1) {
+                        item {
+                            IconNumber(
+                                GlyphKind.COIN, "+${Economy.SEEDHI_CLUB1_SOLVE_PIES}/solve",
+                                tint = MidnightArena.Gold, fontSize = 18.sp,
+                            )
+                        }
+                        item {
+                            IconNumber(
+                                GlyphKind.STAR, "${SeedhiLadder.freeHintsPerPuzzle(def.club)} free hints",
+                                tint = MidnightArena.Cyan, fontSize = 18.sp,
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    repeat(SeedhiLadder.PUZZLES_PER_LEVEL) { i ->
+                    repeat(def.puzzles) { i ->
                         Box(
                             Modifier.weight(1f).height(8.dp).clip(RoundedCornerShape(4.dp))
                                 .background(
@@ -253,7 +358,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                 }
                 Spacer(Modifier.height(18.dp))
                 PrimaryCta(
-                    "Play ${def.type.displayName}", onClick = { message = ""; lastSkip = null; playing = true },
+                    "Play", onClick = { message = ""; completion = null; lastSkip = null; playing = true },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -262,7 +367,7 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
                 SectionLabel("Journey", modifier = Modifier.weight(1f))
                 if (state.level > 4) {
                     Text(
-                        if (showAllCompleted) "Recent only" else "Show levels 1–${state.level - 1}",
+                        if (showAllCompleted) "Recent" else "All levels",
                         color = MidnightArena.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.clickable { showAllCompleted = !showAllCompleted }.padding(4.dp),
                     )
@@ -273,68 +378,78 @@ internal fun SeedhiScreen(repo: PiRepository, progress: SeedhiProgress?, pies: I
         items(SeedhiLadder.levelDefs(journeyStart, journeyCount)) { d ->
             val current = d.level == state.level
             val done = d.level < state.level
+            // Winding path: node swings left-centre-right as levels climb.
+            val swing = listOf(0f, 0.32f, 0.58f, 0.32f)[(d.level - 1) % 4]
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .clickable(enabled = done) {
-                        replayDef = d
-                        replayPuzzleIdx = 0
-                    }
-                    .padding(vertical = 5.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
             ) {
-                Box(
-                    Modifier.size(48.dp).clip(CircleShape)
-                        .background(
-                            when {
-                                current -> MidnightArena.Violet
-                                done -> MidnightArena.Lime.copy(alpha = 0.2f)
-                                else -> MidnightArena.Card
-                            },
-                        )
-                        .border(1.dp, if (current) MidnightArena.Violet else MidnightArena.Border, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (done) Icon(Icons.Filled.Check, null, tint = MidnightArena.Lime)
-                    else Text(
-                        "${d.level}", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        color = if (current) Color.White else MidnightArena.Muted, fontSize = 18.sp,
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
+                if (swing > 0f) Spacer(Modifier.weight(swing))
+                PathNode(
+                    state = when {
+                        done -> PathNodeState.DONE
+                        current -> PathNodeState.CURRENT
+                        else -> PathNodeState.LOCKED
+                    },
+                    label = "${d.level}",
+                    modifier = Modifier.size(64.dp)
+                        .semantics {
+                            contentDescription = "Level ${d.level}, ${d.type.displayName}" + when {
+                                done -> ", done, tap to replay"
+                                current -> ", current level"
+                                else -> ", locked"
+                            }
+                        },
+                    // No per-level star record exists — never invent one.
+                    stars = 0,
+                    onClick = if (done) {
+                        { replayDef = d; replayPuzzleIdx = 0 }
+                    } else null,
+                )
+                Spacer(Modifier.width(12.dp))
+                Column {
                     Text(
-                        "Level ${d.level} · ${d.type.displayName}",
+                        d.type.displayName,
                         color = if (current) MidnightArena.Text else MidnightArena.Muted,
                         fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 16.sp,
                     )
-                    Text(
-                        "Club ${d.club} · ${d.rows}×${d.cols}" + if (d.isClubFinale) " · finale +75 Pies" else "",
-                        color = MidnightArena.Faint, fontSize = 12.sp,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DifficultyDots(level = d.difficulty, modifier = Modifier.height(12.dp))
+                        if (d.isClubFinale) {
+                            Spacer(Modifier.width(8.dp))
+                            IconNumber(
+                                GlyphKind.COIN, "+${Economy.SEEDHI_CLUB_COMPLETE_PIES}",
+                                tint = MidnightArena.Gold, fontSize = 14.sp,
+                            )
+                        }
+                        if (done) {
+                            Spacer(Modifier.width(8.dp))
+                            Text("Replay", color = MidnightArena.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
-                when {
-                    current -> StatChip("You are here", tint = MidnightArena.Violet)
-                    done -> StatChip("Replay", tint = MidnightArena.Cyan)
-                }
+                Spacer(Modifier.weight(1f - swing))
             }
         }
         item {
             Spacer(Modifier.height(20.dp))
             GlassCard(Modifier.fillMaxWidth(), onClick = { drills = true }) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(52.dp).clip(RoundedCornerShape(16.dp))
-                            .background(MidnightArena.Lime.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.FitnessCenter, null, tint = MidnightArena.Lime)
-                    }
+                    Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(52.dp), tint = MidnightArena.Lime)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Akhada Drills", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = MidnightArena.Text)
-                        Text("11 families · 5 levels · count or timed sets", color = MidnightArena.Muted, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            IconNumber(
+                                GlyphKind.TARGET, "${DrillConfig.DEFAULT_QUESTION_COUNT} Qs",
+                                tint = MidnightArena.Muted,
+                            )
+                            IconNumber(
+                                GlyphKind.COIN, "+${Economy.DRILL_SET_PIES}/set",
+                                tint = MidnightArena.Gold,
+                            )
+                        }
                     }
                     Icon(Icons.Filled.ChevronRight, null, tint = MidnightArena.Muted)
                 }
@@ -357,15 +472,19 @@ private fun SeedhiPlay(
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+            GameMotif(gameId = seedhiMotifId(def.type), modifier = Modifier.size(40.dp))
+            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(def.type.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
                 Text(
-                    "Level ${state.level} · puzzle ${state.puzzleIdx + 1}/${SeedhiLadder.PUZZLES_PER_LEVEL} · ${def.rows}×${def.cols}",
-                    color = MidnightArena.Muted, fontSize = 13.sp,
+                    "L${state.level} · ${(state.puzzleIdx + 1).coerceAtMost(def.puzzles)}/${def.puzzles}",
+                    color = MidnightArena.Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 )
             }
-            PiesChip(pies)
+            IconNumber(GlyphKind.COIN, "$pies", tint = MidnightArena.Gold, fontSize = 19.sp)
         }
+        Spacer(Modifier.height(8.dp))
+        RuleSteps(seedhiRuleSteps(def.type))
         if (feedback.isNotEmpty()) {
             Spacer(Modifier.height(4.dp))
             Text(feedback, color = MidnightArena.Rose, fontSize = 13.sp, fontWeight = FontWeight.Bold)
@@ -383,21 +502,21 @@ private fun SeedhiPlay(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            SecondaryCta(
-                text = "Hint" + if (SeedhiLadder.nextHintCost(state) == 0) " (free)" else " (${SeedhiLadder.nextHintCost(state)} Pies)",
+            CoinActionButton(
+                label = "Hint", kind = GlyphKind.STAR, cost = SeedhiLadder.nextHintCost(state),
                 onClick = {
                     if (onHint()) {
                         feedback = ""
                         hintTick++
                     } else {
-                        feedback = "Not enough Pies for a hint"
+                        feedback = "Not enough Pies"
                     }
                 },
                 modifier = Modifier.weight(1f),
             )
-            SecondaryCta(
-                text = "Skip" + if (SeedhiLadder.nextSkipCost(state, LocalDate.now()) == 0) " (free)"
-                else " (${SeedhiLadder.nextSkipCost(state, LocalDate.now())} Pies)",
+            CoinActionButton(
+                label = "Skip", kind = GlyphKind.BOLT,
+                cost = SeedhiLadder.nextSkipCost(state, LocalDate.now()),
                 onClick = onSkip,
                 modifier = Modifier.weight(1f),
             )
@@ -420,15 +539,18 @@ private fun SeedhiReplayPlay(
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+            GameMotif(gameId = seedhiMotifId(def.type), modifier = Modifier.size(40.dp))
+            Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(def.type.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
                 Text(
-                    "Replay · Level ${def.level} · puzzle ${puzzleIdx + 1}/${SeedhiLadder.PUZZLES_PER_LEVEL} · ${def.rows}×${def.cols}",
-                    color = MidnightArena.Cyan, fontSize = 13.sp,
+                    "Replay · L${def.level} · ${puzzleIdx + 1}/${def.puzzles}",
+                    color = MidnightArena.Cyan, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 )
             }
-            StatChip("Practice", tint = MidnightArena.Cyan)
         }
+        Spacer(Modifier.height(8.dp))
+        RuleSteps(seedhiRuleSteps(def.type))
         Spacer(Modifier.height(14.dp))
         Box(Modifier.weight(1f)) {
             key(def.level, puzzleIdx, seed) {
@@ -442,13 +564,12 @@ private fun SeedhiReplayPlay(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            SecondaryCta(
-                text = "Hint (practice)",
-                onClick = { hintTick++ },
-                modifier = Modifier.weight(1f),
+            CoinActionButton(
+                label = "Hint", kind = GlyphKind.STAR, cost = 0,
+                onClick = { hintTick++ }, modifier = Modifier.weight(1f),
             )
             SecondaryCta(
-                text = "Next puzzle",
+                text = "Next",
                 onClick = onSolved,
                 modifier = Modifier.weight(1f),
             )
@@ -480,7 +601,7 @@ private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved:
     }
     val active = puzzle
     if (active == null) {
-        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Queens…")
+        PuzzleLoading("${def.gridSize}×${def.gridSize}")
         return
     }
     var queens by remember(seed) { mutableStateOf<Set<Cell>>(emptySet()) }
@@ -501,11 +622,7 @@ private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved:
     }
     val check = active.check(queens)
     Column {
-        Text(
-            "One queen per row, column & colour region. Queens can't touch, even diagonally.",
-            color = MidnightArena.Muted, fontSize = 13.sp,
-        )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(2.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             for (r in 0 until def.gridSize) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
@@ -545,7 +662,7 @@ private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved:
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            "${queens.size}/${def.gridSize} queens" +
+            "♛ ${queens.size}/${def.gridSize}" +
                 if (check.problem != null) " · conflict!" else "",
             color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted,
         )
@@ -562,7 +679,7 @@ private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: 
     }
     val active = puzzle
     if (active == null) {
-        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Tango…")
+        PuzzleLoading("${def.gridSize}×${def.gridSize}")
         return
     }
     var grid by remember(seed) { mutableStateOf(active.startGrid()) }
@@ -580,11 +697,7 @@ private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: 
     val check = active.check(grid)
     val n = def.gridSize
     Column {
-        Text(
-            "Fill ☀/☾ — equal numbers per row & column, never three in a row. = same, × different.",
-            color = MidnightArena.Muted, fontSize = 13.sp,
-        )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(2.dp))
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val gap = 6.dp
             val cellSize = (maxWidth - gap * (n - 1)) / n
@@ -679,11 +792,11 @@ private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: 
         }
         Spacer(Modifier.height(10.dp))
         val hintText = when (check.problem) {
-            TangoProblem.CONSTRAINT_VIOLATED -> "A = or × clue is broken"
-            TangoProblem.THREE_IN_A_LINE -> "Three identical symbols in a line"
-            TangoProblem.COUNT_EXCEEDED -> "Too many ☀ or ☾ in a row/column"
-            TangoProblem.GIVEN_CHANGED, TangoProblem.WRONG_SIZE -> "Rule broken — adjust a cell"
-            null -> "Tap a cell: ☀ → ☾ → empty"
+            TangoProblem.CONSTRAINT_VIOLATED -> "= / × broken"
+            TangoProblem.THREE_IN_A_LINE -> "Three in line!"
+            TangoProblem.COUNT_EXCEEDED -> "Too many ☀/☾"
+            TangoProblem.GIVEN_CHANGED, TangoProblem.WRONG_SIZE -> "Rule broken"
+            null -> "Tap: ☀ → ☾ → ·"
         }
         Text(
             hintText,
@@ -702,7 +815,7 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
     }
     val active = puzzle
     if (active == null) {
-        PuzzleLoading("Building ${def.gridSize}×${def.gridSize} Zip…")
+        PuzzleLoading("${def.gridSize}×${def.gridSize}")
         return
     }
     var path by remember(seed) { mutableStateOf(listOf(active.startCell)) }
@@ -727,11 +840,7 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
     }
     val check = active.check(path)
     Column {
-        Text(
-            "Draw one path through every cell, hitting numbers in order.",
-            color = MidnightArena.Muted, fontSize = 13.sp,
-        )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(2.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             for (r in 0 until def.gridSize) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
@@ -782,8 +891,8 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER) "Number out of order — undo"
-                else "${path.size}/${active.cellCount} cells",
+                if (check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER) "Out of order — undo"
+                else "${path.size}/${active.cellCount}",
                 color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted,
                 modifier = Modifier.weight(1f),
             )
@@ -808,7 +917,7 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
     }
     val active = puzzle
     if (active == null) {
-        PuzzleLoading("Building ${size.size}×${size.size} Sudoku Mini…")
+        PuzzleLoading("${size.size}×${size.size}")
         return
     }
     val n = size.size
@@ -826,9 +935,10 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
         }
     }
     Column {
-        Text(
-            "Sudoku Mini ${n}×$n (${difficulty.name.lowercase().replaceFirstChar { it.uppercase() }}) — 1–$n in every row, column & box.",
-            color = MidnightArena.Muted, fontSize = 13.sp,
+        IconNumber(
+            GlyphKind.TARGET,
+            "${n}×$n ${difficulty.name.lowercase().replaceFirstChar { it.uppercase() }}",
+            tint = MidnightArena.Muted,
         )
         Spacer(Modifier.height(12.dp))
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -926,8 +1036,7 @@ private fun FlipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: (
     }
 
     Column {
-        Text("Flip two cards — match all ${def.pairs} pairs.", color = MidnightArena.Muted, fontSize = 13.sp)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(2.dp))
         key(tick, hintedPair) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 for (r in 0 until def.rows) {
@@ -981,7 +1090,7 @@ private fun FlipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: (
             }
         }
         Spacer(Modifier.height(10.dp))
-        Text("Moves: ${game.moves} · pairs ${game.matchedPairs}/${def.pairs}", color = MidnightArena.Muted)
+        IconNumber(GlyphKind.STAR, "${game.matchedPairs}/${def.pairs} pairs · ${game.moves} moves", tint = MidnightArena.Muted)
     }
     LaunchedEffect(busy) {
         if (busy) {
@@ -1009,6 +1118,7 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
     }
     var localSamples by remember(persistedSamples) { mutableStateOf(persistedSamples) }
     var streakQualifiedByDrill by remember { mutableStateOf(false) }
+    var drillPiesEarned by remember { mutableStateOf<Int?>(null) }
 
     val recommendation = remember(localSamples, difficulty) {
         DrillInsights.recommend(localSamples, currentDifficulty = difficulty)
@@ -1025,6 +1135,7 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
             onBack = { family = null },
             onDone = { sum, records, sessionMs ->
                 summary = sum
+                drillPiesEarned = null
                 val newSamples = records.map { it.toSample() }
                 localSamples = (localSamples + newSamples).takeLast(com.imkks.pidangal.data.PiPrefs.MAX_STORED_DRILL_SAMPLES)
                 localMsToday += sessionMs
@@ -1043,6 +1154,10 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
                     if (persistedTotal >= thresholdMs) {
                         repo.qualifyStreak(todayKey)
                     }
+                    // Row 21: a completed set pays Pies (daily cap in repo).
+                    drillPiesEarned = if (sum.attempted > 0) {
+                        repo.awardDrillSetPies(setKey = java.util.UUID.randomUUID().toString())
+                    } else 0
                 }
             },
         )
@@ -1061,66 +1176,110 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
             Spacer(Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+                Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(44.dp), tint = MidnightArena.Lime)
+                Spacer(Modifier.width(10.dp))
                 Column {
                     Text("Akhada Drills", fontWeight = FontWeight.Bold, fontSize = 26.sp, color = MidnightArena.Text)
-                    Text("Levels 1–5 · +2 XP per correct · 5 min qualifies streak", color = MidnightArena.Muted, fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        IconNumber(GlyphKind.TARGET, "${DrillConfig.DEFAULT_QUESTION_COUNT} Qs", tint = MidnightArena.Muted)
+                        IconNumber(GlyphKind.COIN, "+${Economy.DRILL_SET_PIES}/set", tint = MidnightArena.Gold)
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Filled.LocalFireDepartment, null,
-                        tint = if (goalReached) MidnightArena.Lime else MidnightArena.Cyan,
+                    QuestRing(
+                        fraction = (localMsToday.toFloat() / goalMs).coerceIn(0f, 1f),
+                        kind = GlyphKind.FLAME, modifier = Modifier.size(56.dp),
+                        done = goalReached,
                     )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        if (goalReached) "Daily drill streak goal met (${secToday / 60}m ${secToday % 60}s)"
-                        else "Today's drill time: ${secToday / 60}m ${secToday % 60}s / ${Streak.DRILL_MINUTES_TO_QUALIFY}m",
-                        color = if (goalReached) MidnightArena.Lime else MidnightArena.Text,
-                        fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                    )
+                    Spacer(Modifier.width(14.dp))
+                    Column {
+                        Text(
+                            if (goalReached) "Streak goal met!" else "Today",
+                            fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                            color = if (goalReached) MidnightArena.Lime else MidnightArena.Text,
+                        )
+                        IconNumber(
+                            GlyphKind.CLOCK,
+                            "${secToday / 60}m ${secToday % 60}s / ${Streak.DRILL_MINUTES_TO_QUALIFY}m",
+                            tint = MidnightArena.Muted, fontSize = 18.sp,
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { (localMsToday.toFloat() / goalMs).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(4.dp)),
-                    color = if (goalReached) MidnightArena.Lime else MidnightArena.Cyan,
-                    trackColor = MidnightArena.Elevated,
-                )
             }
             if (summary != null) {
                 Spacer(Modifier.height(14.dp))
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Lime) {
-                    SectionLabel("Drill complete · Level ${summary!!.difficulty}", color = MidnightArena.Lime)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "${summary!!.correct}/${summary!!.attempted} correct · best streak ${summary!!.bestStreak}",
-                        fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Text,
-                    )
-                    Text(
-                        "Accuracy ${"%.0f".format(summary!!.accuracy * 100)}% · avg ${"%.1f".format(summary!!.avgMs / 1000.0)}s" +
-                            if (streakQualifiedByDrill) " · Streak qualified!" else "",
-                        color = MidnightArena.Muted,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        VictoryBurst(
+                            modifier = Modifier.size(72.dp),
+                            animate = !LocalReducedMotion.current, victory = true,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            SectionLabel("Drill done · L${summary!!.difficulty}", color = MidnightArena.Lime)
+                            Text(
+                                "${summary!!.correct}/${summary!!.attempted}",
+                                fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                                fontSize = 44.sp, color = MidnightArena.Text,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        item { IconNumber(GlyphKind.FLAME, "×${summary!!.bestStreak}", tint = MidnightArena.Lime, fontSize = 18.sp) }
+                        item {
+                            IconNumber(
+                                GlyphKind.TARGET, "${"%.0f".format(summary!!.accuracy * 100)}%",
+                                tint = MidnightArena.Text, fontSize = 18.sp,
+                            )
+                        }
+                        item {
+                            IconNumber(
+                                GlyphKind.CLOCK, "${"%.1f".format(summary!!.avgMs / 1000.0)}s avg",
+                                tint = MidnightArena.Muted, fontSize = 18.sp,
+                            )
+                        }
+                        if (streakQualifiedByDrill) {
+                            item { IconNumber(GlyphKind.SHIELD, "Streak ✓", tint = MidnightArena.Lime, fontSize = 18.sp) }
+                        }
+                    }
+                    val earned = drillPiesEarned
+                    if (earned != null) {
+                        Spacer(Modifier.height(6.dp))
+                        if (earned > 0) {
+                            IconNumber(GlyphKind.COIN, "+$earned", tint = MidnightArena.Gold, fontSize = 19.sp)
+                        } else {
+                            Text("Daily cap hit · XP counts", color = MidnightArena.Muted, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
             if (recommendation != null) {
                 Spacer(Modifier.height(14.dp))
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Violet) {
-                    SectionLabel("Recommended next drill", color = MidnightArena.Violet)
+                    SectionLabel("Next up", color = MidnightArena.Violet)
                     Spacer(Modifier.height(6.dp))
                     Text(
                         recommendation.family.displayName,
                         fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text,
                     )
-                    Text(
-                        "${"%.0f".format(recommendation.stats.accuracy * 100)}% accuracy over ${recommendation.stats.count} Qs · try Level ${recommendation.suggestedDifficulty}",
-                        color = MidnightArena.Muted, fontSize = 13.sp,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        IconNumber(
+                            GlyphKind.TARGET,
+                            "${"%.0f".format(recommendation.stats.accuracy * 100)}% · ${recommendation.stats.count} Qs",
+                            tint = MidnightArena.Muted,
+                        )
+                        DifficultyDots(level = recommendation.suggestedDifficulty, modifier = Modifier.height(14.dp))
+                    }
                     Spacer(Modifier.height(12.dp))
                     PrimaryCta(
-                        text = "Train ${recommendation.family.displayName} · L${recommendation.suggestedDifficulty}",
+                        text = "Train · L${recommendation.suggestedDifficulty}",
                         onClick = {
                             summary = null
                             difficulty = recommendation.suggestedDifficulty
@@ -1131,17 +1290,22 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
                 }
             }
             Spacer(Modifier.height(16.dp))
-            SectionLabel("Difficulty (1–5)")
+            SectionLabel("Difficulty")
             Spacer(Modifier.height(8.dp))
             val labels = listOf("1", "2", "3", "4", "5")
             val subLabels = listOf("Easy", "Basic", "Med", "Hard", "Max")
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (d in 1..5) {
                     Column(
-                        Modifier.weight(1f).clip(RoundedCornerShape(18.dp))
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(18.dp))
                             .background(if (difficulty == d) MidnightArena.Lime else MidnightArena.Card)
                             .border(1.dp, MidnightArena.Border, RoundedCornerShape(18.dp))
-                            .clickable { difficulty = d }.padding(vertical = 8.dp),
+                            .clickable(role = Role.RadioButton) { difficulty = d }
+                            .semantics {
+                                semanticsSelected = difficulty == d
+                                contentDescription = "Drill difficulty $d, ${subLabels[d - 1]}"
+                            }
+                            .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
@@ -1154,6 +1318,7 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
                             color = if (difficulty == d) MidnightArena.OnPrimary else MidnightArena.Muted,
                             fontSize = 11.sp,
                         )
+                        DifficultyDots(level = d, modifier = Modifier.height(10.dp))
                     }
                 }
             }
@@ -1161,12 +1326,17 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
             SectionLabel("Mode")
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(false to "20 questions", true to "2 min timed").forEach { (isTimed, label) ->
+                listOf(false to "${DrillConfig.DEFAULT_QUESTION_COUNT} Qs", true to "2 min").forEach { (isTimed, label) ->
                     Box(
-                        Modifier.weight(1f).clip(RoundedCornerShape(50))
+                        Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(50))
                             .background(if (timedMode == isTimed) MidnightArena.Violet else MidnightArena.Card)
                             .border(1.dp, MidnightArena.Border, RoundedCornerShape(50))
-                            .clickable { timedMode = isTimed }.padding(vertical = 10.dp),
+                            .clickable(role = Role.RadioButton) { timedMode = isTimed }
+                            .semantics {
+                                semanticsSelected = timedMode == isTimed
+                                contentDescription = "Drill mode $label"
+                            }
+                            .padding(vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -1178,7 +1348,7 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
                 }
             }
             Spacer(Modifier.height(18.dp))
-            SectionLabel("Families")
+            SectionLabel("Pick one")
             Spacer(Modifier.height(10.dp))
         }
         items(DrillFamily.entries) { fam ->
@@ -1188,21 +1358,20 @@ internal fun DrillsScreen(repo: PiRepository, settings: PiSettings, onBack: () -
                 onClick = { summary = null; family = fam },
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(48.dp).clip(RoundedCornerShape(14.dp))
-                            .background(MidnightArena.Lime.copy(alpha = 0.12f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(Icons.Filled.FitnessCenter, null, tint = MidnightArena.Lime)
-                    }
+                    Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(48.dp), tint = MidnightArena.Lime)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(fam.displayName, fontWeight = FontWeight.Bold, color = MidnightArena.Text, fontSize = 17.sp)
-                        Text(
-                            if (famStats != null) "${"%.0f".format(famStats.accuracy * 100)}% over ${famStats.count} Qs · ${fam.description}"
-                            else fam.description,
-                            color = MidnightArena.Muted, fontSize = 13.sp,
-                        )
+                        if (famStats != null) {
+                            IconNumber(
+                                GlyphKind.TARGET,
+                                "${"%.0f".format(famStats.accuracy * 100)}% · ${famStats.count} Qs",
+                                tint = MidnightArena.Muted,
+                            )
+                        } else {
+                            Text(fam.description, color = MidnightArena.Muted, fontSize = 13.sp)
+                        }
+                        DifficultyDots(level = difficulty, modifier = Modifier.height(12.dp))
                     }
                     Icon(Icons.Filled.PlayCircle, null, tint = MidnightArena.Lime)
                 }
@@ -1269,10 +1438,10 @@ private fun DrillPlay(
         is DrillMode.Timed -> (elapsed.toFloat() / mode.durationMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
     }
     val subtitle = when (mode) {
-        is DrillMode.Count -> "Question ${session.attemptedCount + 1} of ${mode.questionCount} · L$difficulty · streak ${session.streak}"
+        is DrillMode.Count -> "Q ${session.attemptedCount + 1}/${mode.questionCount} · L$difficulty"
         is DrillMode.Timed -> {
             val remSec = ((mode.durationMs - elapsed).coerceAtLeast(0L) + 999) / 1000
-            "${remSec / 60}:${"%02d".format(remSec % 60)} left · L$difficulty · ${session.correctCount} right"
+            "${remSec / 60}:${"%02d".format(remSec % 60)} · L$difficulty · ✓${session.correctCount}"
         }
     }
 
@@ -1284,7 +1453,7 @@ private fun DrillPlay(
                 Text(family.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
                 Text(subtitle, color = MidnightArena.Muted, fontSize = 13.sp)
             }
-            ComboChip(combo = session.streak)
+            ComboFlame(combo = session.streak, modifier = Modifier.height(40.dp))
         }
         Spacer(Modifier.height(10.dp))
         LinearProgressIndicator(
@@ -1336,7 +1505,7 @@ private fun DrillPlay(
         if (needsExplicitSubmit) {
             Spacer(Modifier.height(10.dp))
             PrimaryCta(
-                text = "Submit estimate",
+                text = "Submit",
                 onClick = { input.toIntOrNull()?.let { submitAnswer(it) } },
                 enabled = input.toIntOrNull() != null,
                 modifier = Modifier.fillMaxWidth(),
@@ -1359,5 +1528,112 @@ private fun DrillPlay(
             hapticsEnabled = settings.hapticsOn,
         )
         Spacer(Modifier.height(14.dp))
+    }
+}
+
+/** Last Seedhi solve, for the burst + stars + rewards card. */
+private data class SeedhiCompletion(
+    val xp: Int,
+    val pies: Int,
+    val level: Int,
+    val levelCompleted: Boolean,
+    val clubCompleted: Boolean,
+)
+
+/**
+ * Seedhi types have no arena motif of their own; map each to the closest
+ * arena motif (path / memory / grid / duel) so the intro stays graphic.
+ */
+private fun seedhiMotifId(type: SeedhiPuzzleType): String = when (type) {
+    SeedhiPuzzleType.QUEENS -> "hex"
+    SeedhiPuzzleType.TANGO -> "mindsnap"
+    SeedhiPuzzleType.ZIP -> "math_maze"
+    SeedhiPuzzleType.SUDOKU_MINI -> "sudoku"
+    SeedhiPuzzleType.FLIP_MATCH -> "pinball_recall"
+}
+
+/** Max 3 icon steps per type: glyph + 2–3 words, no sentences. */
+private fun seedhiRuleSteps(type: SeedhiPuzzleType): List<Pair<GlyphKind, String>> = when (type) {
+    SeedhiPuzzleType.QUEENS -> listOf(
+        GlyphKind.STAR to "1 per row",
+        GlyphKind.BALANCE to "1 per colour",
+        GlyphKind.TARGET to "No touching",
+    )
+    SeedhiPuzzleType.TANGO -> listOf(
+        GlyphKind.BALANCE to "Equal ☀ ☾",
+        GlyphKind.TARGET to "Never three",
+        GlyphKind.STAR to "= same · × diff",
+    )
+    SeedhiPuzzleType.ZIP -> listOf(
+        GlyphKind.PATH to "One path",
+        GlyphKind.TARGET to "Every cell",
+        GlyphKind.BOLT to "Numbers in order",
+    )
+    SeedhiPuzzleType.SUDOKU_MINI -> listOf(
+        GlyphKind.TARGET to "1–N lines",
+        GlyphKind.BALANCE to "Boxes too",
+        GlyphKind.STAR to "No repeats",
+    )
+    SeedhiPuzzleType.FLIP_MATCH -> listOf(
+        GlyphKind.LEAF to "Flip two",
+        GlyphKind.STAR to "Match pairs",
+        GlyphKind.TARGET to "Clear board",
+    )
+}
+
+@Composable
+private fun RuleSteps(steps: List<Pair<GlyphKind, String>>) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth()
+            .semantics { contentDescription = steps.joinToString(", ") { it.second } },
+    ) {
+        steps.forEach { (kind, label) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+                    .clip(RoundedCornerShape(14.dp)).background(MidnightArena.Card)
+                    .border(1.dp, MidnightArena.Border, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+            ) {
+                Glyph(kind = kind, modifier = Modifier.size(20.dp), tint = MidnightArena.Violet)
+                Spacer(Modifier.width(6.dp))
+                Text(label, color = MidnightArena.Text, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/** Hint/Skip: glyph + word + coin icon-number (or FREE). Cost is real. */
+@Composable
+private fun CoinActionButton(
+    label: String,
+    kind: GlyphKind,
+    cost: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(18.dp)).background(MidnightArena.Card)
+            .border(1.dp, MidnightArena.Border, RoundedCornerShape(18.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics {
+                contentDescription = if (cost == 0) "$label, free" else "$label, $cost Pies"
+            }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Glyph(kind = kind, modifier = Modifier.size(22.dp), tint = MidnightArena.Cyan)
+            Spacer(Modifier.width(7.dp))
+            Text(label, color = MidnightArena.Text, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Spacer(Modifier.width(10.dp))
+            if (cost == 0) {
+                Text("FREE", color = MidnightArena.Lime, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            } else {
+                IconNumber(GlyphKind.COIN, "$cost", tint = MidnightArena.Gold, fontSize = 17.sp)
+            }
+        }
     }
 }

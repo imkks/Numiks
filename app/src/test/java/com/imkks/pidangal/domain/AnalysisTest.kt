@@ -67,12 +67,16 @@ class AnalysisTest {
         fun sample(preset: String, correct: Boolean) =
             PresetSample(preset, correct, ms = 1500, parMs = par)
 
-        // 29 answers: under the insight guard even with an obvious weakness.
-        val thin = List(20) { sample("ADD", true) } + List(9) { sample("DIV", false) }
+        // Guidance gate lowered 30 -> 10 (difficulty report row 21).
+        assertEquals(10, Analysis.MIN_SAMPLE_FOR_INSIGHT)
+
+        // 9 answers: under the insight guard even with an obvious weakness.
+        val thin = List(5) { sample("ADD", true) } + List(4) { sample("DIV", false) }
         assertNull(Analysis.weakestPreset(thin))
 
-        // 30+ answers but the weak preset itself is thin (< 8).
-        val thinPreset = List(26) { sample("ADD", true) } + List(4) { sample("DIV", false) }
+        // 10 answers but the weak preset itself is thin (< 8): the preset
+        // with enough samples is reported instead of guessing on DIV.
+        val thinPreset = List(8) { sample("ADD", true) } + List(2) { sample("DIV", false) }
         assertEquals("ADD", Analysis.weakestPreset(thinPreset))
 
         // Clear weakness with enough data.

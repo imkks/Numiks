@@ -9,7 +9,7 @@ import androidx.room.PrimaryKey
  * Room entities for Pi Dangal (plan §3.3).
  *
  * Honest-data rule: no entity is seeded with fake progress. The only seeded
- * rows are starting states (rating 1200 before placement, Seedhi level 1,
+ * rows are starting states (rating 1000 before placement (900/1200 via onboarding skill), Seedhi level 1,
  * 0 shields) created by [PiRepository.ensureSeeded]. [Profile] stays absent
  * (null) until onboarding completes.
  *
@@ -66,7 +66,7 @@ data class Profile(
 
 /**
  * One rating per [scope] (OVERALL / category / per-game).
- * Seeded for OVERALL at 1200 with [placementDone] = false; placement games
+ * Seeded for OVERALL at 1000 (or onboarding-skill seed) with [placementDone] = false; placement games
  * move it from there. Bands are derived in domain, never stored.
  */
 @Entity(tableName = "rating_state")

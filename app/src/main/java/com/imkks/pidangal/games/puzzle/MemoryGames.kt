@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.puzzle
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -53,7 +54,16 @@ object MindSnapEngine {
 
     const val MAX_LEVEL = 10
 
-    fun configForLevel(level: Int): MindSnapConfig {
+    /**
+     * Level shape, adjusted by bout [difficulty] (easy variety): Easy
+     * shrinks the grid one step (floor 3×3), lights one fewer tile and
+     * flashes 1.5× longer; Hard lights one more tile and flashes 0.85×.
+     * Standard is the tuned table. Perfect-round points stay level-based.
+     */
+    fun configForLevel(
+        level: Int,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): MindSnapConfig {
         val clamped = level.coerceIn(1, MAX_LEVEL)
         // (gridSize, litCount, flashMs) per level 1..10.
         val table = listOf(
@@ -68,8 +78,46 @@ object MindSnapEngine {
             Triple(5, 10, 1000L),
             Triple(5, 11, 900L),
         )
-        val (gridSize, litCount, flashMs) = table[clamped - 1]
+        val (baseGrid, baseLit, baseFlash) = table[clamped - 1]
+        val (gridSize, litCount, flashMs) = when (difficulty) {
+            BoutDifficulty.EASY -> Triple(
+                (baseGrid - 1).coerceAtLeast(3),
+                (baseLit - 1).coerceAtLeast(2),
+                baseFlash * 3 / 2,
+            )
+            BoutDifficulty.STANDARD -> Triple(baseGrid, baseLit, baseFlash)
+            BoutDifficulty.HARD -> Triple(
+                baseGrid,
+                (baseLit + 1).coerceAtMost(baseGrid * baseGrid - 1),
+                (baseFlash * 0.85).toLong(),
+            )
+        }
         return MindSnapConfig(clamped, gridSize, litCount, flashMs, maxTaps = litCount + 2)
+    }
+
+    /**
+     * Per-tile step for SEQUENCE rounds (row 17): flash spread over the
+     * lit tiles, floored at 450 ms (was 320 ms — too fast to encode
+     * order) and capped at 650 ms.
+     */
+    fun sequenceStepMs(config: MindSnapConfig): Long =
+        (config.flashMs / config.litCount.coerceAtLeast(1))
+            .coerceIn(SEQUENCE_STEP_FLOOR_MS, SEQUENCE_STEP_CAP_MS)
+
+    const val SEQUENCE_STEP_FLOOR_MS = 450L
+    const val SEQUENCE_STEP_CAP_MS = 650L
+
+    /**
+     * Bot points for one MindSnap round from its per-tile recall rolls
+     * (row 17): misses now cancel hits at the full rate, exactly like
+     * the player's partial-credit formula — the old half-rate miss
+     * penalty quietly inflated the bot. Perfect recall pays full.
+     */
+    fun botPoints(level: Int, litCount: Int, hits: Int, misses: Int): Int {
+        val perfect = perfectPoints(level)
+        if (misses == 0) return perfect
+        return (perfect.toDouble() * (hits - misses) / litCount.coerceAtLeast(1))
+            .toInt().coerceAtLeast(0)
     }
 
     /** Perfect-round points at [level]: base 80 scaling +10% per level. */
@@ -86,8 +134,9 @@ object MindSnapEngine {
         seed: Long,
         roundIndex: Int = 0,
         mode: MindSnapMode = MindSnapMode.GRID,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
     ): MindSnapRound {
-        val config = configForLevel(level)
+        val config = configForLevel(level, difficulty)
         val random = Random(seed * 1_000_003L + roundIndex * 97L + config.level)
         val cells = (0 until config.gridSize * config.gridSize)
             .shuffled(random)
@@ -203,20 +252,74 @@ object PinballEngine {
 
     const val MAX_LEVEL = 10
 
-    fun configForLevel(level: Int): PinballConfig {
+    /** Drops per bout (row 15: 3 → 5, so one miss is not the bout). */
+    const val DROPS = 5
+
+    /** Share of the bot's non-exact drops that land one slot off (row 15: 0.45 → 0.35). */
+    const val BOT_OFF_BY_ONE_SHARE = 0.35
+
+    /**
+     * Bot exact-exit probability from per-tile [memoryRecall] (row 15):
+     * tracing a whole peg board is not one recall roll, so Standard/Hard
+     * square it (tier 2: 0.63 → 0.40) and Easy cubes it (→ 0.25).
+     */
+    fun botExactProbability(
+        memoryRecall: Double,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): Double = when (difficulty) {
+        BoutDifficulty.EASY -> memoryRecall * memoryRecall * memoryRecall
+        else -> memoryRecall * memoryRecall
+    }
+
+    /** Bot points for one drop given a uniform [roll] in [0, 1). */
+    fun botPointsForRoll(
+        roll: Double,
+        memoryRecall: Double,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): Int {
+        val exact = botExactProbability(memoryRecall, difficulty)
+        return when {
+            roll < exact -> BASE_POINTS
+            roll < exact + (1.0 - exact) * BOT_OFF_BY_ONE_SHARE -> OFF_BY_ONE_POINTS
+            else -> 0
+        }
+    }
+
+    /**
+     * Level shape, adjusted by bout [difficulty]: Easy drops one column
+     * (floor 4) and one row, thins the pegs and studies 1.3× longer;
+     * Hard is the standard board (its extra difficulty is the bot tier).
+     */
+    fun configForLevel(
+        level: Int,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): PinballConfig {
         val clamped = level.coerceIn(1, MAX_LEVEL)
-        val columns = when {
+        val baseColumns = when {
             clamped <= 3 -> 5
             clamped <= 6 -> 6
             else -> 7
         }
-        return PinballConfig(
-            level = clamped,
-            columns = columns,
-            rows = (3 + clamped).coerceAtMost(10), // 4 rows at L1 → 10 from L7
-            pegDensity = 0.30 + 0.04 * (clamped - 1), // 0.30 .. 0.66
-            studyMs = (6000L - 300L * (clamped - 1)).coerceAtLeast(3000L),
-        )
+        val baseRows = (3 + clamped).coerceAtMost(10) // 4 rows at L1 → 10 from L7
+        val baseDensity = 0.30 + 0.04 * (clamped - 1) // 0.30 .. 0.66
+        val baseStudyMs = (6000L - 300L * (clamped - 1)).coerceAtLeast(3000L)
+        return if (difficulty == BoutDifficulty.EASY) {
+            PinballConfig(
+                level = clamped,
+                columns = (baseColumns - 1).coerceAtLeast(4),
+                rows = (baseRows - 1).coerceAtLeast(3),
+                pegDensity = (baseDensity - 0.05).coerceAtLeast(0.20),
+                studyMs = baseStudyMs * 13 / 10,
+            )
+        } else {
+            PinballConfig(
+                level = clamped,
+                columns = baseColumns,
+                rows = baseRows,
+                pegDensity = baseDensity,
+                studyMs = baseStudyMs,
+            )
+        }
     }
 
     /**
@@ -224,8 +327,13 @@ object PinballEngine {
      * redrawn until the ball deflects at least twice and exits away from
      * its entry column — a straight drop is not a memory test.
      */
-    fun generate(level: Int, seed: Long, roundIndex: Int = 0): PinballRound {
-        val config = configForLevel(level)
+    fun generate(
+        level: Int,
+        seed: Long,
+        roundIndex: Int = 0,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): PinballRound {
+        val config = configForLevel(level, difficulty)
         val random = Random(seed * 31_557L + roundIndex * 131L + config.level)
         while (true) {
             val pegs = mutableListOf<PinballPeg>()
@@ -331,24 +439,63 @@ object AnzanEngine {
 
     const val MAX_LEVEL = 10
 
-    /** Level presets: count 5→14, digits 1→3, interval 1000→350 ms. */
-    fun configForLevel(level: Int): AnzanConfig {
+    /**
+     * Bot all-or-nothing round-success probability from per-question
+     * [accuracy] (row 16): summing a whole flash sequence is harder
+     * than one question, so subtract 0.35 (tier 2: 0.84 → 0.49),
+     * floored at 0.05.
+     */
+    fun botRoundProbability(accuracy: Double): Double =
+        (accuracy - 0.35).coerceAtLeast(0.05)
+
+    /**
+     * Level presets: count 5→14, digits 1→3, interval
+     * 1400 − 70·level ms (row 16: was 1050 − 70·level, so level 2
+     * flashes at 1,260 ms instead of 910 ms). Bout [difficulty]: Easy
+     * flashes two fewer numbers (floor 4), single digits, 1.25× slower;
+     * Hard flashes two more numbers 0.85× faster.
+     */
+    fun configForLevel(
+        level: Int,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): AnzanConfig {
         val clamped = level.coerceIn(1, MAX_LEVEL)
-        return AnzanConfig(
-            count = 4 + clamped,
-            digits = when {
-                clamped <= 4 -> 1
-                clamped <= 8 -> 2
-                else -> 3
-            },
-            intervalMs = (1050L - 70L * clamped).coerceAtLeast(350L),
-            allowNegatives = clamped >= 7,
-        )
+        val baseCount = 4 + clamped
+        val baseDigits = when {
+            clamped <= 4 -> 1
+            clamped <= 8 -> 2
+            else -> 3
+        }
+        val baseIntervalMs = (1400L - 70L * clamped).coerceAtLeast(350L)
+        return when (difficulty) {
+            BoutDifficulty.EASY -> AnzanConfig(
+                count = (baseCount - 2).coerceAtLeast(4),
+                digits = 1,
+                intervalMs = (baseIntervalMs * 5 / 4).coerceAtMost(3000L),
+                allowNegatives = false,
+            )
+            BoutDifficulty.STANDARD -> AnzanConfig(
+                count = baseCount,
+                digits = baseDigits,
+                intervalMs = baseIntervalMs,
+                allowNegatives = clamped >= 7,
+            )
+            BoutDifficulty.HARD -> AnzanConfig(
+                count = baseCount + 2,
+                digits = baseDigits,
+                intervalMs = (baseIntervalMs * 0.85).toLong().coerceAtLeast(350L),
+                allowNegatives = clamped >= 7,
+            )
+        }
     }
 
-    /** A full 3-round bout, deterministic per (level, seed). */
-    fun generateSession(level: Int, seed: Long): List<AnzanRound> =
-        generateSession(configForLevel(level), seed)
+    /** A full 3-round bout, deterministic per (level, seed, difficulty). */
+    fun generateSession(
+        level: Int,
+        seed: Long,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): List<AnzanRound> =
+        generateSession(configForLevel(level, difficulty), seed)
 
     /** A full 3-round bout from an explicit drill [config]. */
     fun generateSession(config: AnzanConfig, seed: Long): List<AnzanRound> =

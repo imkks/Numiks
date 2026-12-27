@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.puzzle
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -240,5 +241,72 @@ class MemoryGamesTest {
     @Test(expected = IllegalArgumentException::class)
     fun `anzan config rejects nonsense`() {
         AnzanConfig(count = 1, digits = 1, intervalMs = 500)
+    }
+
+    // -- Difficulty tuning rows 15-17 -------------------------------------------
+
+    @Test
+    fun `pinball bot exact probability is recall squared, 5 drops`() {
+        assertEquals(5, PinballEngine.DROPS)
+        // Tier 2 recall 0.63 -> exact 0.3969 (was 0.63); Easy cubes it.
+        assertEquals(0.63 * 0.63, PinballEngine.botExactProbability(0.63), 1e-9)
+        assertEquals(
+            0.63 * 0.63 * 0.63,
+            PinballEngine.botExactProbability(0.63, BoutDifficulty.EASY), 1e-9,
+        )
+        assertEquals(0.35, PinballEngine.BOT_OFF_BY_ONE_SHARE, 1e-9)
+        val exact = PinballEngine.botExactProbability(0.63)
+        assertEquals(120, PinballEngine.botPointsForRoll(exact - 0.01, 0.63))
+        assertEquals(
+            40,
+            PinballEngine.botPointsForRoll(
+                exact + (1.0 - exact) * 0.35 - 0.01, 0.63,
+            ),
+        )
+        assertEquals(0, PinballEngine.botPointsForRoll(0.99, 0.63))
+        // Easy board is smaller with longer study time.
+        val standard = PinballEngine.configForLevel(2)
+        val easy = PinballEngine.configForLevel(2, BoutDifficulty.EASY)
+        assertTrue(easy.columns < standard.columns)
+        assertTrue(easy.studyMs > standard.studyMs)
+    }
+
+    @Test
+    fun `anzan bot probability accuracy minus 0_35 and slower flash`() {
+        // Tier 2 accuracy 0.84 -> 0.49 (was 0.84); floor 0.05.
+        assertEquals(0.49, AnzanEngine.botRoundProbability(0.84), 1e-9)
+        assertEquals(0.05, AnzanEngine.botRoundProbability(0.30), 1e-9)
+        // Row 16 interval: 1400 - 70*level (level 2: 910 -> 1260ms).
+        assertEquals(1260L, AnzanEngine.configForLevel(2).intervalMs)
+        assertEquals(1330L, AnzanEngine.configForLevel(1).intervalMs)
+        // Easy: fewer numbers, slower; Hard: more numbers, faster.
+        val standard = AnzanEngine.configForLevel(2)
+        val easy = AnzanEngine.configForLevel(2, BoutDifficulty.EASY)
+        val hard = AnzanEngine.configForLevel(2, BoutDifficulty.HARD)
+        assertEquals(4, easy.count)
+        assertTrue(easy.intervalMs > standard.intervalMs)
+        assertTrue(hard.count > standard.count)
+        assertTrue(hard.intervalMs < standard.intervalMs)
+    }
+
+    @Test
+    fun `mindsnap sequence step floor 450 and bot miss penalty full`() {
+        // Level 2: flash 1500ms over 4 lit -> 375ms raw, floored to 450.
+        assertEquals(
+            450L,
+            MindSnapEngine.sequenceStepMs(MindSnapEngine.configForLevel(2)),
+        )
+        // Bot misses cancel hits fully (was half rate): 3 hits 1 miss of
+        // 4 at level 2 (perfect 88) -> 88 * 2/4 = 44, not 55.
+        assertEquals(88, MindSnapEngine.perfectPoints(2))
+        assertEquals(44, MindSnapEngine.botPoints(level = 2, litCount = 4, hits = 3, misses = 1))
+        assertEquals(88, MindSnapEngine.botPoints(level = 2, litCount = 4, hits = 4, misses = 0))
+        assertEquals(0, MindSnapEngine.botPoints(level = 2, litCount = 4, hits = 1, misses = 3))
+        // Easy: fewer lit, longer flash.
+        val standard = MindSnapEngine.configForLevel(4)
+        val easy = MindSnapEngine.configForLevel(4, BoutDifficulty.EASY)
+        assertTrue(easy.litCount < standard.litCount)
+        assertTrue(easy.flashMs > standard.flashMs)
+        assertTrue(easy.gridSize <= standard.gridSize)
     }
 }

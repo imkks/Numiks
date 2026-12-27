@@ -1,6 +1,7 @@
 package com.imkks.pidangal.games.blitz
 
 import com.imkks.pidangal.domain.Analysis
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.SolveClass
 import com.imkks.pidangal.games.bots.BotProfile
 import com.imkks.pidangal.games.bots.BotSimulator
@@ -10,16 +11,42 @@ import com.imkks.pidangal.games.sprint.SprintGenerator
 import com.imkks.pidangal.games.sprint.SprintScoring
 
 /**
- * Time Bank rules (plan §4.2): start with a 30 s bank that drains in real
- * time; a correct answer adds 3 s, a wrong answer removes 5 s; the bank
- * is capped at 45 s and hitting 0 busts the bout. Shared by the player
- * session and the bot simulation so both sides play identical rules.
+ * Time Bank rules (plan §4.2, tuned row 7): start with a 30 s bank that
+ * drains in real time; a correct answer adds 3 s; a wrong answer removes
+ * [PLAYER_WRONG_PENALTY_MS] from the player but [BOT_WRONG_PENALTY_MS]
+ * from the bot (asymmetric on purpose — symmetric softening sims worse
+ * for beginners because bot accuracy compounds over a longer game). The
+ * bank is capped at 45 s and hitting 0 busts the bout. On Easy the
+ * player starts with a 45 s bank capped at 60 s; Standard and Hard both
+ * start at 30 s (Hard's extra difficulty is the stronger bot and harder
+ * questions, not a smaller bank).
  */
 object TimeBankRules {
     const val START_BANK_MS = 30_000L
     const val MAX_BANK_MS = 45_000L
+
+    /** Easy player start bank / cap (row 7 easy variety). */
+    const val EASY_START_BANK_MS = 45_000L
+    const val EASY_MAX_BANK_MS = 60_000L
+
     const val CORRECT_BONUS_MS = 3_000L
-    const val WRONG_PENALTY_MS = 5_000L
+
+    /** Player wrong-answer penalty (row 7: −5 s → −3 s). */
+    const val PLAYER_WRONG_PENALTY_MS = 3_000L
+
+    /** Bot wrong-answer penalty (unchanged −5 s). */
+    const val BOT_WRONG_PENALTY_MS = 5_000L
+
+    /** Back-compat alias: the bot penalty. Prefer the named constants. */
+    const val WRONG_PENALTY_MS = BOT_WRONG_PENALTY_MS
+
+    /** Player start bank for [difficulty]. */
+    fun startBankMsFor(difficulty: BoutDifficulty): Long =
+        if (difficulty == BoutDifficulty.EASY) EASY_START_BANK_MS else START_BANK_MS
+
+    /** Player bank cap for [difficulty]. */
+    fun maxBankMsFor(difficulty: BoutDifficulty): Long =
+        if (difficulty == BoutDifficulty.EASY) EASY_MAX_BANK_MS else MAX_BANK_MS
 
     /**
      * Default cap on a bot simulation. High tiers have positive expected
@@ -34,7 +61,7 @@ object TimeBankRules {
  * Outcome of one [TimeBankSession.submit]. [bankMsAfter] is the bank
  * immediately after this answer (0 when busted); [bankDeltaMs] is the
  * delta actually applied — less than +3 s when the 45 s cap bites, and
- * `-bankBefore` (not the full −5 s) when a wrong answer busts. [accepted]
+ * `-bankBefore` (not the full penalty) when a wrong answer busts. [accepted]
  * is false when the answer arrived at/after the bank emptied or after the
  * session finished; nothing was recorded then. [busted] mirrors
  * [finished] when the bout ended by bank-empty (as opposed to a voluntary
@@ -69,10 +96,9 @@ data class TimeBankResult(
 
 /**
  * A Time Bank bout for the player. Questions come from [SprintGenerator]
- * at `rating + 200` (plan §4.2 "Sprint generator, harder mix" — the +200
- * shifts operand ranges / op unlocks up roughly one step without changing
- * the player's own rating or par expectations elsewhere; question pars
- * come from the generator as usual).
+ * at the content rating for [difficulty] (row 7: the old hidden
+ * `rating + 200` harder-mix tax is removed — questions are the same band
+ * the player faces in Sprint, Easy caps at band 1).
  *
  * Clock model: injected session clock, all `atMs` are ms since bout start.
  * The bank drains continuously: internally the session anchors
@@ -91,10 +117,14 @@ data class TimeBankResult(
 class TimeBankSession(
     val rating: Int,
     seed: Long,
-    val startBankMs: Long = TimeBankRules.START_BANK_MS,
-    val maxBankMs: Long = TimeBankRules.MAX_BANK_MS,
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    val startBankMs: Long = TimeBankRules.startBankMsFor(difficulty),
+    val maxBankMs: Long = TimeBankRules.maxBankMsFor(difficulty),
 ) {
-    private val generator = SprintGenerator(rating + HARDER_MIX_RATING_BUMP, seed)
+    private val generator = SprintGenerator(rating, seed, difficulty)
+
+    /** Content rating after [difficulty] (see [SprintGenerator.contentRating]). */
+    val contentRating: Int get() = generator.contentRating
     private val records = mutableListOf<AnswerRecord>()
 
     private var questionShownAtMs: Long = 0L
@@ -224,7 +254,7 @@ class TimeBankSession(
         val bankAfterMs = if (correct) {
             (bankBeforeMs + TimeBankRules.CORRECT_BONUS_MS).coerceAtMost(maxBankMs)
         } else {
-            bankBeforeMs - TimeBankRules.WRONG_PENALTY_MS
+            bankBeforeMs - TimeBankRules.PLAYER_WRONG_PENALTY_MS
         }
         val bankDeltaMs = bankAfterMs.coerceAtLeast(0L) - bankBeforeMs
 
@@ -316,11 +346,6 @@ class TimeBankSession(
         endedAtMs = atMs.coerceAtLeast(0L)
         finalBankMs = 0L
     }
-
-    companion object {
-        /** Generator rating bump for the harder Time Bank mix (plan §4.2). */
-        const val HARDER_MIX_RATING_BUMP = 200
-    }
 }
 
 /** One bot answer in a Time Bank simulation, with the bank after it. */
@@ -353,16 +378,18 @@ data class TimeBankBotResult(
 }
 
 /**
- * Simulate a bot's Time Bank bout under exactly the player's rules
- * ([TimeBankRules]): bank drains while it solves, +3 s correct, −5 s
- * wrong, 45 s cap, bust at 0. Solve times / accuracy come from
+ * Simulate a bot's Time Bank bout under the bot side of
+ * [TimeBankRules]: bank drains while it solves, +3 s correct, −5 s
+ * wrong (the player pays only −3 s, row 7), 30 s start / 45 s cap
+ * regardless of bout difficulty — Easy's 45 s start is a player-side
+ * advantage, not mirrored to the bot — bust at 0. Solve times / accuracy come from
  * [BotSimulator] (log-normal around the tier median), so the result is
  * deterministic for a given ([profile], [seed]).
  *
  * [parMs] is the par its points are scored against — pass the player's
- * headline par (`SprintScoring.parMsFor(playerRating)`) for an
- * apples-to-apples race, as with `BotSimulator.schedule`; the default is
- * the bot's own rating par. [maxDurationMs] caps the simulation for
+ * average preset par (`SprintScoring.botParMsFor(contentRating)`, row 9)
+ * for an apples-to-apples race, as with `BotSimulator.schedule`; the
+ * default is the bot's own average preset par. [maxDurationMs] caps the simulation for
  * high tiers whose bank drift is positive (see
  * [TimeBankRules.DEFAULT_BOT_MAX_DURATION_MS]); a bot still alive at the
  * cap returns `busted = false, survivedMs = maxDurationMs`.
@@ -373,7 +400,7 @@ data class TimeBankBotResult(
 fun simulateTimeBankBot(
     profile: BotProfile,
     seed: Long,
-    parMs: Long = SprintScoring.parMsFor(profile.rating),
+    parMs: Long = SprintScoring.botParMsFor(profile.rating),
     maxDurationMs: Long = TimeBankRules.DEFAULT_BOT_MAX_DURATION_MS,
     startBankMs: Long = TimeBankRules.START_BANK_MS,
     maxBankMs: Long = TimeBankRules.MAX_BANK_MS,
@@ -428,7 +455,7 @@ fun simulateTimeBankBot(
         bankMs = if (correct) {
             (bankMs + TimeBankRules.CORRECT_BONUS_MS).coerceAtMost(maxBankMs)
         } else {
-            bankMs - TimeBankRules.WRONG_PENALTY_MS
+            bankMs - TimeBankRules.BOT_WRONG_PENALTY_MS
         }
         events.add(
             TimeBankBotEvent(

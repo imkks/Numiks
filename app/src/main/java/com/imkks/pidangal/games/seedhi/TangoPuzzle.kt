@@ -298,19 +298,28 @@ object TangoGenerator {
 
     /**
      * Difficulty-scaled (targetConstraints, targetGivens) for Seedhi clubs
-     * 1..5 and intra-club halves so same-size clubs (e.g. Club 2 vs 3 at 6×6,
-     * Club 4 vs 5 at 8×8) get progressively sparser clues.
+     * 1..5 and intra-club halves so same-size clubs get progressively
+     * sparser clues. Exact ladder targets (difficulty report rows 13–14):
+     * Club 1 (4×4) 6/5 first half, 5/5 second — first Tango always keeps
+     * at least 5 givens before the floor below; Club 2 (still 4×4, 6×6
+     * delayed to Club 3) 5/4 then 4/4; Club 3 (6×6) 10/6 then 9/5;
+     * Club 4 (8×8) 18/9 then 17/8; Club 5 (8×8) 15/7 then 14/6.
      */
     fun targetsFor(size: Int, difficulty: Int, secondHalf: Boolean = false): Pair<Int, Int> {
         val d = difficulty.coerceIn(1, 5)
         val extraTrim = if (secondHalf) 1 else 0
+        if (size <= 4) {
+            return when (d) {
+                1 -> (6 - extraTrim) to 5
+                2 -> (5 - extraTrim) to 4
+                else -> (4 - extraTrim).coerceAtLeast(3) to 3
+            }
+        }
         val constraints = when {
-            size <= 4 -> (5 - extraTrim).coerceAtLeast(3)
             size <= 6 -> (12 - (d - 2).coerceAtLeast(0) * 2 - extraTrim).coerceAtLeast(6)
             else -> (18 - (d - 4).coerceAtLeast(0) * 3 - extraTrim).coerceAtLeast(10)
         }
         val givens = when {
-            size <= 4 -> (4 - extraTrim).coerceAtLeast(2)
             size <= 6 -> (7 - (d - 2).coerceAtLeast(0) - extraTrim).coerceAtLeast(4)
             else -> (9 - (d - 4).coerceAtLeast(0) * 2 - extraTrim).coerceAtLeast(5)
         }
@@ -376,8 +385,9 @@ object TangoGenerator {
             }
         }
 
-        // Strip surplus givens, keeping a floor so the puzzle has an entry.
-        val minGivens = maxOf(2, targetGivens - 2)
+        // Strip surplus givens, keeping a floor of target-1 (row 13) so a
+        // Club 1 board can never strip down to a near-blank entry.
+        val minGivens = maxOf(2, targetGivens - 1)
         for (cell in givens.keys.shuffled(random)) {
             if (givens.size <= minGivens) break
             val trial = givens - cell

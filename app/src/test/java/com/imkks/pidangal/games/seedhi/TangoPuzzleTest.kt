@@ -152,6 +152,19 @@ class TangoPuzzleTest {
     }
 
     @Test
+    fun `club 1 targets keep at least four givens after stripping`() {
+        // Row 13: Club 1 target 6 constraints / 5 givens, floor target-1.
+        val (constraints, givens) = TangoGenerator.targetsFor(4, difficulty = 1, secondHalf = false)
+        assertEquals(6, constraints)
+        assertEquals(5, givens)
+        for (seed in 1L..12L) {
+            val puzzle = TangoGenerator.generate(4, seed, constraints, givens)
+            assertTrue("seed $seed givens ${puzzle.givens.size}", puzzle.givens.size >= givens - 1)
+            assertEquals(1, TangoSolver.countSolutions(4, puzzle.givens, puzzle.constraints, cap = 2))
+        }
+    }
+
+    @Test
     fun `hint points at first wrong or empty cell`() {
         val puzzle = TangoGenerator.generate(6, 8L)
         val start = puzzle.startGrid()

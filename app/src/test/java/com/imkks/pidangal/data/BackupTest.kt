@@ -78,20 +78,22 @@ class BackupTest {
         src.close(); dst.close()
     }
 
-    @Test fun claimQuestAwardsBothPiesAndXpOnce() = runBlocking {
+    @Test fun questAutoClaimsPiesAndXpOnceOnCompletion() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = PiDatabase.createInMemory(ctx)
         val repo = PiRepository(db)
         repo.ensureSeeded()
         val date = "2026-12-26"
         repo.ensureTodayQuests(date)
+        // Completing the quest auto-claims (row 19): no manual claim needed.
         repo.bumpQuestProgress(date, DailyQuests.WIN_2.id, 2, DailyQuests.WIN_2.target)
 
-        assertTrue(repo.claimQuest(date, DailyQuests.WIN_2.id))
         assertEquals(DailyQuests.REWARD_PIES, db.ledgerDao().piesBalance())
         assertEquals(com.imkks.pidangal.domain.Economy.QUEST_XP, db.ledgerDao().xpTotal())
-        // Re-claiming is a no-op.
+        assertTrue(db.questDao().get(date, DailyQuests.WIN_2.id)!!.claimed)
+        // Manual claim afterwards is a harmless idempotent no-op.
         assertEquals(false, repo.claimQuest(date, DailyQuests.WIN_2.id))
+        assertEquals(DailyQuests.REWARD_PIES, db.ledgerDao().piesBalance())
         assertEquals(com.imkks.pidangal.domain.Economy.QUEST_XP, db.ledgerDao().xpTotal())
         db.close()
     }
@@ -129,9 +131,17 @@ class BackupTest {
         repo.applySessionToQuests(date, isWin = false)
         repeat(3) { repo.applySeedhiSolveToQuests(date) }
 
-        assertTrue(repo.claimQuest(date, DailyQuests.WIN_2.id))
-        assertTrue(repo.claimQuest(date, DailyQuests.PLAY_3.id))
-        assertTrue(repo.claimQuest(date, DailyQuests.SEEDHI_3.id))
+        // No recorded first-play date -> first-week set (win1/play3/seedhi1),
+        // and every reward plus the bonus auto-claimed on completion.
+        val rows = db.questDao().getByDate(date)
+        assertEquals(
+            setOf(DailyQuests.WIN_1.id, DailyQuests.PLAY_3.id, DailyQuests.SEEDHI_1.id),
+            rows.map { it.questId }.toSet(),
+        )
+        assertTrue(rows.all { it.claimed })
+        assertEquals(false, repo.claimQuest(date, DailyQuests.WIN_1.id))
+        assertEquals(false, repo.claimQuest(date, DailyQuests.PLAY_3.id))
+        assertEquals(false, repo.claimQuest(date, DailyQuests.SEEDHI_1.id))
 
         val expectedPies = 3 * DailyQuests.REWARD_PIES + DailyQuests.ALL_BONUS_PIES
         assertEquals(expectedPies, db.ledgerDao().piesBalance())
@@ -139,7 +149,7 @@ class BackupTest {
         db.close()
     }
 
-    @Test fun repairStreakWithPiesSpends200AtomicallyAndIsIdempotent() = runBlocking {
+    @Test fun repairStreakWithPiesSpendsScaledCostAtomicallyAndIsIdempotent() = runBlocking {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
         val db = PiDatabase.createInMemory(ctx)
         val repo = PiRepository(db)
@@ -150,10 +160,11 @@ class BackupTest {
         assertEquals(false, repo.repairStreakWithPies(yesterday))
         assertEquals(null, db.streakDao().get(yesterday))
 
-        // Credit 250 Pies -> repair succeeds, deducts 200, covers yesterday.
+        // Credit 250 Pies -> repair succeeds. No prior streak rows, so the
+        // restored streak is 1 day and the scaled cost is 50 (row 20).
         repo.awardPies("test:seed", 250, "test", null)
         assertTrue(repo.repairStreakWithPies(yesterday))
-        assertEquals(50, db.ledgerDao().piesBalance())
+        assertEquals(200, db.ledgerDao().piesBalance())
         val repaired = db.streakDao().get(yesterday)!!
         assertEquals(false, repaired.qualified)
         assertEquals(true, repaired.shieldUsed)
@@ -161,7 +172,7 @@ class BackupTest {
         // Repeat call on same date is a no-op (does not charge again).
         repo.awardPies("test:topup", 300, "test", null)
         assertEquals(false, repo.repairStreakWithPies(yesterday))
-        assertEquals(350, db.ledgerDao().piesBalance())
+        assertEquals(500, db.ledgerDao().piesBalance())
         db.close()
     }
 }

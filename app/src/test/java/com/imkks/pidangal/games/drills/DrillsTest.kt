@@ -157,6 +157,15 @@ class DrillsTest {
     }
 
     @Test
+    fun `default drill set is a 10 question warm-up at difficulty 1`() {
+        // Row 21: short default set, gentlest difficulty.
+        assertEquals(10, DrillConfig.DEFAULT_QUESTION_COUNT)
+        val config = DrillConfig(DrillFamily.TABLES)
+        assertEquals(1, config.difficulty)
+        assertEquals(DrillMode.Count(10), config.mode)
+    }
+
+    @Test
     fun `count session finishes after N answers with honest summary`() {
         val session = DrillSession(
             DrillConfig(
@@ -278,8 +287,13 @@ class DrillsTest {
 
     @Test
     fun `weak family needs minimum samples and is not nagged when strong`() {
-        // Too little data overall.
-        assertNull(DrillInsights.weakestFamily(samples(DrillFamily.TABLES, 2, 8)))
+        // Too little data overall (gate is 10 samples, row 21).
+        assertNull(DrillInsights.weakestFamily(samples(DrillFamily.TABLES, 1, 8)))
+        // At the gate, a clearly weak family is surfaced.
+        assertEquals(
+            DrillFamily.TABLES,
+            DrillInsights.weakestFamily(samples(DrillFamily.TABLES, 2, 8))?.family,
+        )
         // Enough overall, but the weak family itself is below the per-family floor.
         val thinWeak = samples(DrillFamily.TABLES, 25, 0) +
             samples(DrillFamily.FRACTIONS, 0, 5)

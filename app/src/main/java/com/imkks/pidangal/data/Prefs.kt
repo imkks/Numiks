@@ -9,9 +9,11 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.imkks.pidangal.domain.BoutDifficulty
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 /**
@@ -37,6 +39,13 @@ data class PiSettings(
     val drillDate: String = "",
     val drillMsToday: Long = 0L,
     val drillSamplesEncoded: String = "",
+    /**
+     * Player-chosen bout difficulty; null = never chosen, so the UI should
+     * fall back to [BoutDifficulty.defaultFor] for the player's rating/games.
+     */
+    val boutDifficulty: BoutDifficulty? = null,
+    /** First-play local date `yyyy-MM-dd`; "" = not recorded yet. */
+    val firstPlayDate: String = "",
 )
 
 class PiPrefs(context: Context) {
@@ -60,6 +69,11 @@ class PiPrefs(context: Context) {
             drillDate = prefs[Keys.DRILL_DATE] ?: "",
             drillMsToday = prefs[Keys.DRILL_MS_TODAY] ?: 0L,
             drillSamplesEncoded = prefs[Keys.DRILL_SAMPLES] ?: "",
+            // Unknown/corrupt stored names read as "never chosen" (null),
+            // not STANDARD, so the gentle default still applies.
+            boutDifficulty = BoutDifficulty.entries
+                .firstOrNull { it.name == prefs[Keys.BOUT_DIFFICULTY] },
+            firstPlayDate = prefs[Keys.FIRST_PLAY_DATE] ?: "",
         )
     }
 
@@ -70,6 +84,13 @@ class PiPrefs(context: Context) {
     val soundOn: Flow<Boolean> = settings.map { it.soundOn }
     val hapticsOn: Flow<Boolean> = settings.map { it.hapticsOn }
     val reducedMotion: Flow<Boolean> = settings.map { it.reducedMotion }
+
+    /** Chosen bout difficulty; null until the player picks one explicitly. */
+    val boutDifficulty: Flow<BoutDifficulty?> = settings.map { it.boutDifficulty }
+
+    /** First-play local date `yyyy-MM-dd`; null until first recorded. */
+    val firstPlayDate: Flow<String?> =
+        settings.map { it.firstPlayDate.ifBlank { null } }
 
     suspend fun setOnboardingDone(done: Boolean) = edit { it[Keys.ONBOARDING_DONE] = done }
 
@@ -84,6 +105,28 @@ class PiPrefs(context: Context) {
     suspend fun setHapticsOn(on: Boolean) = edit { it[Keys.HAPTICS_ON] = on }
 
     suspend fun setReducedMotion(on: Boolean) = edit { it[Keys.REDUCED_MOTION] = on }
+
+    suspend fun setBoutDifficulty(difficulty: BoutDifficulty) =
+        edit { it[Keys.BOUT_DIFFICULTY] = difficulty.name }
+
+    /**
+     * Records [date] (`yyyy-MM-dd`) as the first-play date if none is stored
+     * yet, and returns the stored value either way. Set-once: later calls
+     * never move it, so the first-week quest window cannot restart.
+     */
+    suspend fun ensureFirstPlayDate(date: String): String {
+        firstPlayDate.first()?.let { return it }
+        var stored = date
+        edit { prefs ->
+            val existing = prefs[Keys.FIRST_PLAY_DATE]?.ifBlank { null }
+            if (existing != null) {
+                stored = existing
+            } else {
+                prefs[Keys.FIRST_PLAY_DATE] = date
+            }
+        }
+        return stored
+    }
 
     /**
      * Atomically accumulates today's drill duration (resetting when [date] rolls over)
@@ -124,6 +167,8 @@ class PiPrefs(context: Context) {
         val DRILL_DATE = stringPreferencesKey("drill_date")
         val DRILL_MS_TODAY = androidx.datastore.preferences.core.longPreferencesKey("drill_ms_today")
         val DRILL_SAMPLES = stringPreferencesKey("drill_samples")
+        val BOUT_DIFFICULTY = stringPreferencesKey("bout_difficulty")
+        val FIRST_PLAY_DATE = stringPreferencesKey("first_play_date")
     }
 
     companion object {

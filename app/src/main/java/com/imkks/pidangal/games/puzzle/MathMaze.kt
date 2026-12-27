@@ -13,6 +13,8 @@ sealed interface MazeTile {
  * the path starts and ends on number tiles) + operand size.
  */
 enum class MathMazeDifficulty(val size: Int, val pathTiles: Int, val maxOperand: Int) {
+    /** Easy-bout board (row 10 easy variety): smaller 4×4 search space. */
+    BEGINNER(4, 7, 9),
     EASY(5, 7, 9),
     MEDIUM(6, 9, 12),
     HARD(6, 11, 15),

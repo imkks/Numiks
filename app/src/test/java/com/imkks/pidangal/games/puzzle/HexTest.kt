@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.puzzle
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.games.bots.BotProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -230,5 +231,23 @@ class HexTest {
         var corner = HexEngine.newGame(9)
         corner = HexEngine.place(corner, 0)
         assertTrue(HexEngine.chooseMove(corner, topTier, seed = 1L) is HexMove.Place)
+    }
+
+    @Test
+    fun `arena board size by tier and difficulty`() {
+        // Row 10: tier 1 is 5x5, Easy stays 5x5 through tier 3.
+        assertEquals(5, HexEngine.boardSizeForTier(1))
+        assertEquals(7, HexEngine.boardSizeForTier(2))
+        assertEquals(7, HexEngine.boardSizeForTier(3))
+        assertEquals(9, HexEngine.boardSizeForTier(6))
+        assertEquals(11, HexEngine.boardSizeForTier(8))
+        for (tier in 1..3) {
+            assertEquals(5, HexEngine.boardSizeForTier(tier, BoutDifficulty.EASY))
+        }
+        assertEquals(7, HexEngine.boardSizeForTier(1, BoutDifficulty.HARD))
+        assertEquals(11, HexEngine.boardSizeForTier(5, BoutDifficulty.HARD))
+        assertEquals(11, HexEngine.boardSizeForTier(8, BoutDifficulty.HARD))
+        // A 5x5 game is playable end to end.
+        assertEquals(25, HexEngine.newGame(HexEngine.boardSizeForTier(1)).cells.size)
     }
 }

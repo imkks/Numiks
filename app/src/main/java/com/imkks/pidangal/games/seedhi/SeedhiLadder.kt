@@ -10,19 +10,24 @@ import java.time.LocalDate
  * - A **club** is [LEVELS_PER_CLUB] levels; completing a club pays
  *   [Economy.SEEDHI_CLUB_COMPLETE_PIES] Pies once (idempotency key in the
  *   result, ledger insert-ignore does the rest).
- * - A **level** is [PUZZLES_PER_LEVEL] puzzles of one type; the type rotates
- *   Queens → Tango → Zip → Sudoku-mini → Flip Match by level, so every club
- *   contains each type exactly twice and the club finale (level 10, 20, …)
- *   is always Flip Match.
+ * - A **level** is [puzzlesPerLevel] puzzles of one type (3 in Clubs 1–2,
+ *   4 in Clubs 3–4, 5 from Club 5 — difficulty report row 11); the type
+ *   rotates Flip Match → Sudoku Mini → Tango → Zip → Queens by level
+ *   (row 12: familiar/gentle first, one new mechanic per level), so every
+ *   club contains each type exactly twice, opens with Flip Match and ends
+ *   with a Queens finale.
  * - Grid size and difficulty scale with the club and cap at club 5
- *   (Queens 5×5 → 8×8, Tango 4×4 → 8×8, …); past the cap the ladder is
- *   endless at max difficulty with fresh deterministic seeds per puzzle.
+ *   (Queens 4×4 in Club 1's first half → 8×8, Tango 4×4 through Club 2,
+ *   6×6 from Club 3, 8×8 from Club 4 — rows 13–14 stagger the jumps so no
+ *   club boundary doubles two board types at once); past the cap the
+ *   ladder is endless at max difficulty with fresh deterministic seeds.
  * - Every solve pays [Economy.SEEDHI_SOLVE_XP] × combo multiplier. Combo is
  *   the count of consecutive solves; the multiplier steps ×1 → ×2 at a
  *   3-streak and ×3 at a 5-streak (one perfect level). Combo does not carry
  *   across days (plan: idle-reset next day) and a skip resets it.
- * - Hints: first hint on a puzzle is free, then
- *   [Economy.SEEDHI_HINT_COST_PIES] Pies each. Skips: [FREE_SKIPS_PER_DAY]
+ * - Hints: first [freeHintsPerPuzzle] hints on a puzzle are free (2 in
+ *   Club 1, 1 after — row 20), then [Economy.SEEDHI_HINT_COST_PIES] Pies
+ *   each. Skips: [FREE_SKIPS_PER_DAY]
  *   free per day, then [Economy.EXTRA_SKIP_COST_PIES] Pies each.
  *
  * This file is a pure state machine: it never touches the DB or the ledger.
@@ -34,7 +39,7 @@ import java.time.LocalDate
  * insufficient-Pies sheet; nothing here can drive a balance negative.
  */
 
-/** Puzzle types in ladder rotation order. */
+/** Puzzle types. Declaration order is seed-salt only; rotation is [SeedhiLadder.ROTATION]. */
 enum class SeedhiPuzzleType(val displayName: String) {
     QUEENS("Queens"),
     TANGO("Tango"),
@@ -60,6 +65,8 @@ data class SeedhiLevelDef(
     val cols: Int,
     val difficulty: Int,
     val seed: Long,
+    /** Puzzles in this level ([SeedhiLadder.puzzlesPerLevel] for its club). */
+    val puzzles: Int = SeedhiLadder.puzzlesPerLevel(club),
 ) {
     /** True for level 10, 20, … — finishing it completes the club. */
     val isClubFinale: Boolean get() = levelInClub == SeedhiLadder.LEVELS_PER_CLUB
@@ -70,7 +77,7 @@ data class SeedhiLevelDef(
     /** Card pairs for Flip Match levels; 0 for other types. */
     val pairs: Int get() = if (type == SeedhiPuzzleType.FLIP_MATCH) rows * cols / 2 else 0
 
-    /** Board size for Sudoku Mini levels (4×4 in Club 1, 6×6 from Club 2). */
+    /** Board size for Sudoku Mini (4×4 through Club 2's first half, then 6×6). */
     fun sudokuSize(): com.imkks.pidangal.games.puzzle.SudokuSize =
         if (gridSize <= 4) com.imkks.pidangal.games.puzzle.SudokuSize.FOUR
         else com.imkks.pidangal.games.puzzle.SudokuSize.SIX
@@ -79,8 +86,10 @@ data class SeedhiLevelDef(
     fun sudokuDifficulty(): com.imkks.pidangal.games.puzzle.SudokuDifficulty = when {
         club == 1 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
             else com.imkks.pidangal.games.puzzle.SudokuDifficulty.EASY
-        club == 2 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
-            else com.imkks.pidangal.games.puzzle.SudokuDifficulty.EASY
+        // Row 14 stagger: Club 2 first half stays 4x4 but Hard givens;
+        // the 6x6 board arrives in the second half at Easy.
+        club == 2 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.EASY
+            else com.imkks.pidangal.games.puzzle.SudokuDifficulty.HARD
         club == 3 -> if (isSecondHalf) com.imkks.pidangal.games.puzzle.SudokuDifficulty.HARD
             else com.imkks.pidangal.games.puzzle.SudokuDifficulty.MEDIUM
         club == 4 -> com.imkks.pidangal.games.puzzle.SudokuDifficulty.HARD
@@ -94,7 +103,9 @@ data class SeedhiLevelDef(
 
 /**
  * Persistable ladder state. [level] ≥ 1, [puzzleIdx] in
- * 0 until [SeedhiLadder.PUZZLES_PER_LEVEL], [combo] = consecutive solves in
+ * 0 until [SeedhiLadder.puzzlesPerLevel] of the level's club (legacy states
+ * past the new, shorter count complete the level on the next solve/skip),
+ * [combo] = consecutive solves in
  * the current run, [hintsUsed] = hints taken on the current puzzle,
  * [skipsDate]/[skipsUsed] = free-skip counter for that local date
  * (`yyyy-MM-dd`, "" before the first skip), [lastSolveDate] = local date of
@@ -155,9 +166,34 @@ data class SeedhiHintResult(
 object SeedhiLadder {
 
     const val LEVELS_PER_CLUB = 10
+
+    /** Legacy maximum puzzles per level (Club 5+); prefer [puzzlesPerLevel]. */
     const val PUZZLES_PER_LEVEL = 5
     const val FREE_SKIPS_PER_DAY = 5
+
+    /** Free hints per puzzle outside Club 1; Club 1 gets one extra (row 20). */
     const val FREE_HINTS_PER_PUZZLE = 1
+    const val FREE_HINTS_CLUB_1 = 2
+
+    /** Gentle-first rotation (row 12): familiar types before new mechanics. */
+    val ROTATION: List<SeedhiPuzzleType> = listOf(
+        SeedhiPuzzleType.FLIP_MATCH,
+        SeedhiPuzzleType.SUDOKU_MINI,
+        SeedhiPuzzleType.TANGO,
+        SeedhiPuzzleType.ZIP,
+        SeedhiPuzzleType.QUEENS,
+    )
+
+    /** Puzzles per level by club (row 11): Club 1 = 30 puzzles, not 50. */
+    fun puzzlesPerLevel(club: Int): Int = when {
+        club <= 2 -> 3
+        club <= 4 -> 4
+        else -> 5
+    }
+
+    /** Free hints on one puzzle in [club] (row 20). */
+    fun freeHintsPerPuzzle(club: Int): Int =
+        if (club <= 1) FREE_HINTS_CLUB_1 else FREE_HINTS_PER_PUZZLE
 
     /** Combo streak at which the XP multiplier steps to ×2 / ×3. */
     const val COMBO_X2_STREAK = 3
@@ -172,9 +208,9 @@ object SeedhiLadder {
     /** Position of [level] inside its club, 1..[LEVELS_PER_CLUB]. */
     fun levelInClub(level: Int): Int = (level.coerceAtLeast(1) - 1) % LEVELS_PER_CLUB + 1
 
-    /** Puzzle type for [level]: plain rotation, level 1 = Queens. */
+    /** Puzzle type for [level]: [ROTATION], level 1 = Flip Match. */
     fun typeForLevel(level: Int): SeedhiPuzzleType =
-        SeedhiPuzzleType.entries[(level.coerceAtLeast(1) - 1) % SeedhiPuzzleType.entries.size]
+        ROTATION[(level.coerceAtLeast(1) - 1) % ROTATION.size]
 
     /** Difficulty band 1..5 for [level]; rises one band per club, then caps. */
     fun difficultyForLevel(level: Int): Int = clubForLevel(level).coerceAtMost(5)
@@ -184,27 +220,31 @@ object SeedhiLadder {
         val lvl = level.coerceAtLeast(1)
         val club = clubForLevel(lvl)
         val type = typeForLevel(lvl)
+        val secondHalf = levelInClub(lvl) > LEVELS_PER_CLUB / 2
         // Board dimensions per type, scaling with club and capping.
         // Flip Match grids always have an even cell count (whole pairs).
         val (rows, cols) = when (type) {
             SeedhiPuzzleType.QUEENS -> {
-                val n = (4 + club).coerceAtMost(8) // 5,6,7,8,8…
+                // Row 13: 4x4 teaches in Club 1's first half, 5x5 after.
+                val n = if (club == 1 && !secondHalf) 4 else (4 + club).coerceAtMost(8)
                 n to n
             }
             SeedhiPuzzleType.TANGO -> {
+                // Row 14: 6x6 delayed to Club 3; Club 2 stays 4x4, sparser.
                 val n = when (club) {
-                    1 -> 4
-                    2, 3 -> 6
+                    1, 2 -> 4
+                    3 -> 6
                     else -> 8
                 }
                 n to n
             }
             SeedhiPuzzleType.ZIP -> {
-                val n = (4 + club).coerceAtMost(8) // 5,6,7,8,8…
+                val n = if (club == 1 && !secondHalf) 4 else (4 + club).coerceAtMost(8)
                 n to n
             }
             SeedhiPuzzleType.SUDOKU_MINI -> {
-                val n = if (club == 1) 4 else 6
+                // Row 14: 4x4 through Club 2's first half, 6x6 from its second.
+                val n = if (club == 1 || (club == 2 && !secondHalf)) 4 else 6
                 n to n
             }
             SeedhiPuzzleType.FLIP_MATCH -> when (club) {
@@ -277,7 +317,8 @@ object SeedhiLadder {
 
     /** Pies the next hint on the current puzzle would cost (0 = free hint). */
     fun nextHintCost(state: SeedhiState): Int =
-        if (state.hintsUsed < FREE_HINTS_PER_PUZZLE) 0 else Economy.SEEDHI_HINT_COST_PIES
+        if (state.hintsUsed < freeHintsPerPuzzle(clubForLevel(state.level))) 0
+        else Economy.SEEDHI_HINT_COST_PIES
 
     /** Pies a skip right now would cost (0 while free skips remain today). */
     fun nextSkipCost(state: SeedhiState, today: LocalDate): Int =
@@ -289,7 +330,7 @@ object SeedhiLadder {
      * Record a solve of the current puzzle on [today]: combo grows (from 0
      * if the last solve was on an earlier day), XP = 15 × multiplier, and
      * the ladder advances one puzzle — rolling into the next level after
-     * [PUZZLES_PER_LEVEL] puzzles and paying club Pies when a club finale
+     * [puzzlesPerLevel] puzzles and paying club Pies when a club finale
      * level is finished. Hints reset for the new puzzle.
      */
     fun onSolve(state: SeedhiState, today: LocalDate): SeedhiSolveResult {
@@ -361,7 +402,7 @@ object SeedhiLadder {
     }
 
     /**
-     * Take a hint on the current puzzle: first one free, then
+     * Take a hint on the current puzzle: first [freeHintsPerPuzzle] free, then
      * [Economy.SEEDHI_HINT_COST_PIES] Pies; rejected (state unchanged) when
      * [piesBalance] cannot cover it. What the hint *shows* is the puzzle
      * engine's business (each engine exposes its solution for hint cells).
@@ -396,11 +437,17 @@ object SeedhiLadder {
 
     private class Advanced(val state: SeedhiState, val levelCompleted: Boolean)
 
-    /** Move one puzzle forward, rolling into the next level; hints reset. */
+    /**
+     * Move one puzzle forward, rolling into the next level; hints reset.
+     * A legacy [SeedhiState.puzzleIdx] at/past the club's (now shorter)
+     * puzzle count completes the level on this step — existing progress is
+     * never rewound or stranded.
+     */
     private fun advance(state: SeedhiState): Advanced {
         val level = state.level.coerceAtLeast(1)
-        val idx = state.puzzleIdx.coerceIn(0, PUZZLES_PER_LEVEL - 1)
-        return if (idx + 1 >= PUZZLES_PER_LEVEL) {
+        val perLevel = puzzlesPerLevel(clubForLevel(level))
+        val idx = state.puzzleIdx.coerceAtLeast(0)
+        return if (idx + 1 >= perLevel) {
             Advanced(
                 state = state.copy(level = level + 1, puzzleIdx = 0, hintsUsed = 0),
                 levelCompleted = true,

@@ -13,6 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -21,6 +24,7 @@ import com.imkks.pidangal.data.AnswerRow
 import com.imkks.pidangal.data.PiSettings
 import com.imkks.pidangal.data.SessionResults
 import com.imkks.pidangal.design.*
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.Economy
 import com.imkks.pidangal.domain.PresetSample
 import com.imkks.pidangal.domain.Rating
@@ -44,62 +48,62 @@ data class GameMeta(
 val GAME_META = mapOf(
     "sprint" to GameMeta(
         "Sprint", "60s",
-        listOf("Most points wins the bout", "Streaks build combo points", "Wrong answer breaks combo"),
+        listOf("Most points wins", "Streaks = combo points", "Wrong breaks combo"),
         "60s", category = "BLITZ",
     ),
     "ability" to GameMeta(
         "Ability", "90s",
-        listOf("HCF, LCM, roots, powers, mod & more", "Harder presets, bigger points (base 120)", "Wrong answer breaks combo"),
+        listOf("HCF · LCM · roots · powers", "Harder = bigger points", "Wrong breaks combo"),
         "90s", category = "BLITZ",
     ),
     "timebank" to GameMeta(
         "Time Bank", "30s bank",
-        listOf("Correct answer: +3s bank", "Wrong answer: −5s bank", "Survive longer than the bot"),
+        listOf("Correct: +3s", "Wrong: −3s", "Outlast your rival"),
         "bank", category = "BLITZ",
     ),
     "fastest" to GameMeta(
         "Fastest Finger", "60s",
-        listOf("Same question, first correct scores", "Wrong answer locks you out", "Bot is racing you on every question"),
+        listOf("First correct scores", "Wrong = locked out", "Race every question"),
         "60s", category = "BLITZ",
     ),
     "flash_anzan" to GameMeta(
         "Flash Anzan", "3 rounds",
-        listOf("Numbers flash one by one", "Type the running total", "Unrated — pure speed practice"),
+        listOf("Numbers flash fast", "Type the total", "Practice · unrated"),
         "3 rounds", category = "PRACTICE", usesScoreAsBest = true, rated = false,
     ),
     "crossmath" to GameMeta(
         "CrossMath", "Grid",
-        listOf("Fill blanks so rows balance", "Columns must balance too", "Beat the bot's solve pace"),
+        listOf("Rows must balance", "Columns too", "Beat rival's pace"),
         "puzzle", category = "PUZZLE", usesScoreAsBest = true,
     ),
     "kenken" to GameMeta(
         "KenKen", "Cages",
-        listOf("1–N in every row and column", "Cages hit their target", "Beat the bot's solve pace"),
+        listOf("1–N every line", "Cages hit target", "Beat rival's pace"),
         "puzzle", category = "PUZZLE", usesScoreAsBest = true,
     ),
     "math_maze" to GameMeta(
         "Math Maze", "Path",
-        listOf("Walk adjacent tiles", "Alternate number and operator", "Land on gold at the target value"),
+        listOf("Walk adjacent tiles", "Number, operator, repeat", "Land gold = target"),
         "puzzle", category = "PUZZLE", usesScoreAsBest = true,
     ),
     "sudoku" to GameMeta(
         "Sudoku", "Grid",
-        listOf("Unique solution, always", "Conflicts glow rose", "Beat the bot's solve pace"),
+        listOf("One solution, always", "Conflicts glow rose", "Beat rival's pace"),
         "puzzle", category = "PUZZLE", usesScoreAsBest = true,
     ),
     "mindsnap" to GameMeta(
         "MindSnap", "5 rounds",
-        listOf("Tiles flash, then vanish", "Rounds 4–5 test flash sequence", "Perfect rounds pay full points"),
+        listOf("Tiles flash, vanish", "Recall them all", "Perfect = full points"),
         "5 rounds", category = "MEMORY", usesScoreAsBest = true,
     ),
     "pinball_recall" to GameMeta(
-        "Pinball Recall", "3 drops",
-        listOf("Study the peg board", "Ball deflects off pegs", "Call the exit column"),
-        "3 drops", category = "MEMORY", usesScoreAsBest = true,
+        "Pinball Recall", "5 drops",
+        listOf("Study the pegs", "Ball bounces down", "Call exit column"),
+        "5 drops", category = "MEMORY", usesScoreAsBest = true,
     ),
     "hex" to GameMeta(
         "Hex", "Connect",
-        listOf("Connect top to bottom", "Bot connects left to right", "Swap rule keeps it fair"),
+        listOf("You: top → bottom", "Rival: left → right", "Swap keeps fair"),
         "duel", category = "STRATEGY", usesScoreAsBest = true,
     ),
 )
@@ -110,8 +114,13 @@ internal fun BlitzGameScreen(
     game: String, tier: Int, rating: Int, gamesPlayed: Int, settings: PiSettings,
     weakPresets: Set<AbilityPreset> = emptySet(),
     difficultyRating: Int = rating,
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
     onFinish: (BoutOutcome) -> Unit,
 ) {
+    // [tier] arrives already difficulty-adjusted from Root
+    // (BoutDifficulty.adjustedTier); [difficulty] here drives content
+    // rating, banks and bot pacing inside the engines — do not
+    // re-adjust the tier or Easy/Hard would apply twice.
     val bot = BotProfile.forTier(tier)
     val seed = remember { System.nanoTime() }
     val startedAt = remember { System.currentTimeMillis() }
@@ -120,30 +129,34 @@ internal fun BlitzGameScreen(
     val durationMs = when (game) { "ability" -> 90_000L; "timebank" -> Long.MAX_VALUE; else -> 60_000L }
 
     val ability = remember {
-        if (game == "ability") AbilitySession(rating = difficultyRating, seed = seed, weakPresets = weakPresets) else null
+        if (game == "ability") AbilitySession(rating = difficultyRating, seed = seed, weakPresets = weakPresets, difficulty = difficulty) else null
     }
-    val timeBank = remember { if (game == "timebank") TimeBankSession(rating = difficultyRating, seed = seed) else null }
-    val fastest = remember { if (game == "fastest") FastestFingerSession(difficultyRating, seed, bot) else null }
+    val timeBank = remember { if (game == "timebank") TimeBankSession(rating = difficultyRating, seed = seed, difficulty = difficulty) else null }
+    val fastest = remember { if (game == "fastest") FastestFingerSession(difficultyRating, seed, bot, difficulty = difficulty) else null }
 
-    // Single deterministic Time Bank bot simulation scored against player's headline par.
+    val contentRating = difficulty.contentRating(difficultyRating)
+
+    // Single deterministic Time Bank bot simulation scored against the
+    // player's average preset par (row 9).
     val timeBankBot = remember {
         if (game == "timebank") {
             simulateTimeBankBot(
                 profile = bot,
                 seed = seed xor 0x5DEECE66DL,
-                parMs = SprintScoring.parMsFor(difficultyRating),
+                parMs = SprintScoring.botParMsFor(contentRating),
             )
         } else null
     }
-    // Ability bot uses Ability base points (120) and Ability solve pacing (~1.45× Sprint par).
+    // Ability bot: base 120, average-preset par (row 9), solve pacing
+    // 1.8× its Sprint median (row 6).
     val botEvents = remember {
         when (game) {
             "ability" -> BotSimulator(seed xor 0x5DEECE66DL, bot)
                 .schedule(
                     durationMs = 90_000L,
-                    parMs = AbilityPar.parMsFor(difficultyRating, AbilityPreset.MULT),
+                    parMs = AbilityPar.botParMsFor(contentRating),
                     basePoints = BlitzScoring.ABILITY_BASE_POINTS,
-                    solveScale = 1.45,
+                    solveScale = BlitzScoring.ABILITY_BOT_SOLVE_SCALE,
                 )
                 .map { it.atMs to it.cumulativeScore }
             "timebank" -> timeBankBot!!.events.map { it.atMs to it.cumulativeScore }
@@ -289,7 +302,7 @@ internal fun BlitzGameScreen(
                 result = result, placement = false, placementGamesAfter = 0,
                 gameType = game, gameName = meta.name, durationLabel = resultLabelOverride ?: meta.durationLabel,
                 rows = rows, samples = samples, fastestMs = fastestMs,
-                seed = seed, startedAt = startedAt, rated = rated,
+                seed = seed, startedAt = startedAt, rated = rated, difficulty = difficulty,
             ),
         )
     }
@@ -321,13 +334,13 @@ internal fun BlitzGameScreen(
                             statusLine = when (lastEv.type) {
                                 FastestFingerEventType.BOT_WON -> "${bot.name} took it!"
                                 FastestFingerEventType.QUESTION_EXPIRED -> "Timed out"
-                                FastestFingerEventType.QUESTION_DEAD -> "Both missed — next!"
+                                FastestFingerEventType.QUESTION_DEAD -> "Both missed!"
                                 else -> ""
                             }
                         } else if (events.any { it.type == FastestFingerEventType.BOT_WRONG_LOCKED }) {
                             // Keep player's typed input intact when bot misses!
                             statusPositive = true
-                            statusLine = "${bot.name} missed — steal it!"
+                            statusLine = "${bot.name} missed — steal!"
                         }
                     }
                     if (elapsed >= 60_000) { finish(false); break }
@@ -335,7 +348,7 @@ internal fun BlitzGameScreen(
                 timeBank != null -> {
                     if (timeBankBot != null && timeBankBot.busted && elapsed >= timeBankBot.survivedMs && statusLine.isEmpty()) {
                         statusPositive = true
-                        statusLine = "${bot.name} busted — you outlasted them!"
+                        statusLine = "${bot.name} busted!"
                     }
                     if (timeBank.checkBust(elapsed)) { finish(false); break }
                 }
@@ -359,7 +372,7 @@ internal fun BlitzGameScreen(
                 if (!v.accepted) return
                 correct = v.correct; points = v.points
                 statusPositive = v.bankDeltaMs >= 0
-                statusLine = if (v.bankDeltaMs >= 0) "+${v.bankDeltaMs / 1000}s bank" else "${v.bankDeltaMs / 1000}s bank"
+                statusLine = if (v.bankDeltaMs >= 0) "+${v.bankDeltaMs / 1000}s" else "${v.bankDeltaMs / 1000}s"
                 if (v.finished) { input = ""; finish(false); return }
             }
             else -> {
@@ -368,8 +381,8 @@ internal fun BlitzGameScreen(
                 statusPositive = v.correct
                 statusLine = when {
                     v.botTookIt -> "${bot.name} took it!"
-                    v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED -> "Locked out — ${bot.name} racing…"
-                    v.outcome == FastestFingerSubmitOutcome.REJECTED_LOCKED -> "Locked out on this question"
+                    v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED -> "Locked out!"
+                    v.outcome == FastestFingerSubmitOutcome.REJECTED_LOCKED -> "Locked out!"
                     else -> ""
                 }
                 if (!v.questionResolved && (v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED ||
@@ -389,25 +402,47 @@ internal fun BlitzGameScreen(
         bankMs != null -> ((bankMs + 999) / 1000).toInt()
         else -> (((durationMs - elapsed).coerceAtLeast(0) + 999) / 1000).toInt()
     }
-    val totalSeconds = when (game) { "ability" -> 90; "timebank" -> 45; else -> 60 }
+    val totalSeconds = when (game) { "ability" -> 90; "timebank" -> (TimeBankRules.maxBankMsFor(difficulty) / 1000).toInt(); else -> 60 }
 
+    val animateHud = !LocalReducedMotion.current
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { paused = true }) { Icon(Icons.Filled.Pause, "Pause", tint = MidnightArena.Text) }
+            GameMotif(gameId = game, modifier = Modifier.size(38.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(meta.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
             Spacer(Modifier.weight(1f))
-            TimerRing(secondsLeft = secondsLeft, totalSeconds = totalSeconds, size = 68.dp)
-            Spacer(Modifier.weight(1f))
-            if (game == "fastest") StatChip("First correct wins", tint = MidnightArena.Lime) else ComboChip(combo = combo)
+            ComboFlame(combo = combo, modifier = Modifier.height(40.dp))
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            meta.name + if (bankMs != null) " · bank ${(bankMs / 1000)}s · ${elapsed / 1000}s survived" else "",
-            color = MidnightArena.Muted, modifier = Modifier.fillMaxWidth(),
-            textAlign = TextAlign.Center, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(10.dp))
-        ScoreRaceBar(youScore = playerScore, botScore = botScoreNow, botName = bot.name)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp)).background(MidnightArena.Card)
+                .border(1.dp, MidnightArena.Border, RoundedCornerShape(24.dp))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            TimerRing(
+                fraction = if (totalSeconds > 0) (secondsLeft.toFloat() / totalSeconds).coerceIn(0f, 1f) else 0f,
+                modifier = Modifier.size(64.dp)
+                    .semantics { contentDescription = "$secondsLeft seconds left" },
+                color = if (secondsLeft < 10) MidnightArena.Rose else MidnightArena.Lime,
+                centerText = "$secondsLeft",
+            )
+            Spacer(Modifier.width(12.dp))
+            RivalScoreHud(
+                playerScore = playerScore, rivalScore = botScoreNow,
+                rivalTier = tier, rivalName = bot.name, animate = animateHud,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (bankMs != null) {
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                IconNumber(GlyphKind.CLOCK, "${elapsed / 1000}s", tint = MidnightArena.Cyan)
+            }
+        }
         Spacer(Modifier.weight(1f))
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
             key(tick) {
@@ -478,23 +513,29 @@ internal fun BlitzGameScreen(
             onDismissRequest = { paused = false },
             containerColor = MidnightArena.Elevated,
             title = { Text("Paused", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
-            text = { Text("Clock is frozen for you and ${bot.name}.", color = MidnightArena.Muted) },
+            text = { Text("Clock frozen.", color = MidnightArena.Muted) },
             confirmButton = { TextButton(onClick = { paused = false }) { Text("Resume", color = MidnightArena.Lime, fontWeight = FontWeight.Bold) } },
-            dismissButton = { TextButton(onClick = { showQuit = true }) { Text("Quit bout", color = MidnightArena.Rose) } },
+            dismissButton = { TextButton(onClick = { showQuit = true }) { Text("Quit", color = MidnightArena.Rose) } },
         )
     }
     if (showQuit) {
         AlertDialog(
             onDismissRequest = { showQuit = false },
             containerColor = MidnightArena.Elevated,
-            title = { Text("Quit this bout?", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
-            text = { Text("Quitting late counts as a loss for rating; early quits don't.", color = MidnightArena.Muted) },
+            title = { Text("Quit?", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    if (elapsed >= when (game) { "ability" -> 45_000L; "timebank" -> 15_000L; else -> 30_000L })
+                        "Counts as rated loss." else "No rating change.",
+                    color = MidnightArena.Muted,
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { showQuit = false; paused = false; finish(resigned = true) }) {
                     Text("Quit", color = MidnightArena.Rose, fontWeight = FontWeight.Bold)
                 }
             },
-            dismissButton = { TextButton(onClick = { showQuit = false }) { Text("Keep playing", color = MidnightArena.Lime) } },
+            dismissButton = { TextButton(onClick = { showQuit = false }) { Text("Keep going", color = MidnightArena.Lime) } },
         )
     }
 }
@@ -503,3 +544,81 @@ private data class OutcomeParts(
     val score: Int, val botScore: Int, val correct: Int, val attempted: Int,
     val rows: List<AnswerRow>, val samples: List<PresetSample>, val fastestMs: Long?,
 )
+
+/** Rival face mood from the live score gap — honest, data-driven. */
+internal fun rivalMood(playerScore: Int, rivalScore: Int): RivalMood = when {
+    rivalScore > playerScore -> RivalMood.HAPPY
+    playerScore > rivalScore -> RivalMood.BEATEN
+    else -> RivalMood.FIERCE
+}
+
+/**
+ * You-vs-rival race HUD: big count-up scores, race track, rival face.
+ * Fractions are score / current leader (floor 100) — real relative
+ * progress, no invented target.
+ */
+@Composable
+internal fun RivalScoreHud(
+    playerScore: Int,
+    rivalScore: Int,
+    rivalTier: Int,
+    rivalName: String,
+    animate: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val ceiling = maxOf(playerScore, rivalScore, 100).toFloat()
+    Column(
+        modifier = modifier.semantics {
+            contentDescription = "You $playerScore, $rivalName $rivalScore"
+        },
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column {
+                Text("YOU", color = MidnightArena.Lime, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                CountUpNumber(
+                    value = playerScore, modifier = Modifier,
+                    fontSize = 34.sp, color = MidnightArena.Text, animate = animate,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            RivalAvatar(
+                tier = rivalTier, modifier = Modifier.size(44.dp),
+                mood = rivalMood(playerScore, rivalScore),
+            )
+            Spacer(Modifier.width(8.dp))
+            Column(horizontalAlignment = Alignment.End) {
+                Text(rivalName.uppercase(), color = MidnightArena.Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                CountUpNumber(
+                    value = rivalScore, modifier = Modifier,
+                    fontSize = 34.sp, color = MidnightArena.Muted, animate = animate,
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        RaceTrack(
+            playerFraction = (playerScore / ceiling).coerceIn(0f, 1f),
+            rivalFraction = (rivalScore / ceiling).coerceIn(0f, 1f),
+            rivalTier = rivalTier, modifier = Modifier.fillMaxWidth().height(34.dp),
+            animate = animate,
+        )
+    }
+}
+
+/** Glyph + short number/word — the icon-number unit used across HUDs. */
+@Composable
+internal fun IconNumber(
+    kind: GlyphKind,
+    text: String,
+    tint: Color = MidnightArena.Text,
+    modifier: Modifier = Modifier,
+    fontSize: androidx.compose.ui.unit.TextUnit = 16.sp,
+) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        Glyph(kind = kind, modifier = Modifier.size(20.dp), tint = tint)
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+            fontSize = fontSize, color = tint,
+        )
+    }
+}

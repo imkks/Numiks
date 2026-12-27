@@ -42,6 +42,7 @@ import com.imkks.pidangal.games.bots.BotProfile
 import com.imkks.pidangal.games.bots.BotSimulator
 import com.imkks.pidangal.games.drills.DrillInsights
 import com.imkks.pidangal.games.sprint.SprintScoring
+import com.imkks.pidangal.games.seedhi.SeedhiLadder
 import com.imkks.pidangal.games.sprint.SprintSession
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -50,6 +51,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class Tab(val label: String, val icon: ImageVector) {
     PLAY("Play", Icons.Filled.PlayArrow),
@@ -63,8 +65,15 @@ sealed interface Screen {
     data object Setup : Screen
     data class Main(val tab: Tab = Tab.PLAY) : Screen
     data class GameDetail(val game: String = "sprint") : Screen
-    data class Game(val tier: Int, val placement: Boolean = false, val game: String = "sprint") : Screen
+    data class Game(
+        val tier: Int,
+        val placement: Boolean = false,
+        val game: String = "sprint",
+        /** Chosen bout difficulty; placement always runs STANDARD (honest calibration). */
+        val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ) : Screen
     data class Result(val bout: BoutOutcome) : Screen
+    data object Drills : Screen
 }
 
 data class BoutOutcome(
@@ -92,6 +101,10 @@ data class BoutOutcome(
     val seed: Long = 0L,
     val startedAt: Long = 0L,
     val rated: Boolean = true,
+    /** Difficulty the bout was played at (drives rating/Pies adjustment + result copy). */
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    val placementWinsAfter: Int = 0,
+    val placementLossesAfter: Int = 0,
 )
 
 @Composable
@@ -117,6 +130,11 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf<Screen?>(null) }
     var loaded by remember { mutableStateOf(false) }
+    // Bout difficulty: persisted choice, else the new-player default.
+    // Local override keeps the selector responsive before DataStore emits.
+    val storedDifficulty by prefs.boutDifficulty.collectAsState(initial = null)
+    var localDifficulty by remember { mutableStateOf<BoutDifficulty?>(null) }
+    var pendingSkillRating by remember { mutableIntStateOf(1000) }
 
     LaunchedEffect(Unit) {
         repo.ensureSeeded()
@@ -162,9 +180,28 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     }
 
     val rating = ratingState?.value ?: PiRepository.STARTING_RATING
+    val gamesPlayed = ratingState?.gamesPlayed ?: 0
+    val difficulty = localDifficulty ?: storedDifficulty
+        ?: BoutDifficulty.defaultFor(rating, gamesPlayed)
+    fun onDifficultyChange(next: BoutDifficulty) {
+        localDifficulty = next
+        scope.launch { prefs.setBoutDifficulty(next) }
+    }
     val ratingsByScope = remember(allRatings) { allRatings.associateBy { it.scope } }
-    fun difficultyRatingFor(gameType: String): Int =
-        ratingsByScope[RatingScopes.forGame(gameType)]?.value ?: rating
+    // Row 4 + easy variety: category difficulty is seeded/capped from the
+    // overall rating (never a fresh 1200 ambush), then the chosen
+    // difficulty caps/lifts the content rating.
+    fun difficultyRatingFor(gameType: String): Int {
+        val cat = ratingsByScope[RatingScopes.forGame(gameType)]
+        val base = PiRepository.categoryDifficultyRating(
+            rating, cat?.value ?: PiRepository.STARTING_RATING,
+        )
+        return difficulty.contentRating(base)
+    }
+    // Row 2 placement counts: draws count as relief, like losses.
+    val placementGamesDone = ratingState?.placementGames ?: 0
+    val placementLosses = (placementGamesDone - placementWins).coerceAtLeast(0)
+    val nextPlacementTier = placementTier(placementWins, placementLosses)
     val qualifiedDates = streakRows.filter { it.qualified }.mapNotNull {
         runCatching { LocalDate.parse(it.date) }.getOrNull()
     }.toSet()
@@ -208,18 +245,25 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                 )
                 Screen.Setup -> SetupScreen(
                     onBack = { screen = Screen.Welcome },
+                    onSkillSelected = { pendingSkillRating = it },
                     onPlayPlacement = { playerName, goal, daily ->
                         scope.launch {
                             repo.completeOnboarding(playerName, goal, daily)
-                            screen = Screen.Game(placementTierForWins(rating, placementWins), placement = true)
+                            // Row 5: New 900 / Okay 1000 / Fast 1200.
+                            repo.applyOnboardingSkill(pendingSkillRating)
+                            screen = Screen.Game(
+                                placementTier(0, 0), placement = true,
+                                difficulty = BoutDifficulty.STANDARD,
+                            )
                         }
                     },
                     onSkipPlacement = { playerName, goal, daily ->
                         scope.launch {
                             repo.completeOnboarding(playerName, goal, daily)
-                            val cur = ratingState ?: RatingState(
+                            repo.applyOnboardingSkill(pendingSkillRating)
+                            val cur = repo.overallRating.first() ?: RatingState(
                                 scope = RatingScopes.OVERALL,
-                                value = PiRepository.STARTING_RATING,
+                                value = pendingSkillRating,
                                 gamesPlayed = 0,
                                 placementDone = true,
                                 placementGames = 0,
@@ -241,7 +285,13 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     seedhiLevel = seedhi?.level ?: 1, settings = settings, recentAnswers = recentAnswers,
                     onSprint = { screen = Screen.GameDetail("sprint") },
                     onGame = { g -> screen = Screen.GameDetail(g) },
-                    onPlacement = { screen = Screen.Game(placementTierForWins(rating, placementWins), placement = true) },
+                    onPlacement = {
+                        screen = Screen.Game(nextPlacementTier, placement = true,
+                            difficulty = BoutDifficulty.STANDARD)
+                    },
+                    difficulty = difficulty,
+                    onDifficultyChange = { onDifficultyChange(it) },
+                    onDrills = { screen = Screen.Drills },
                     onClaimQuest = { qid -> scope.launch { repo.claimQuest(DateKeys.today(), qid) } },
                     onToggleSound = { scope.launch { prefs.setSoundOn(it) } },
                     onToggleHaptics = { scope.launch { prefs.setHapticsOn(it) } },
@@ -250,7 +300,8 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                         scope.launch {
                             val held = shields?.count ?: 0
                             if (held < 2 && repo.spendPies(
-                                    "shield:buy:${System.currentTimeMillis()}", 150, "shield_buy", null,
+                                    "shield:buy:${System.currentTimeMillis()}",
+                                    Economy.STREAK_SHIELD_COST_PIES, "shield_buy", null,
                                 )
                             ) {
                                 repo.setShields(held + 1)
@@ -261,7 +312,7 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     repairedStreakPreview = repairedStreakPreview,
                     onRepairStreak = {
                         scope.launch {
-                            repo.repairStreakWithPies(yesterday.toString())
+                            repo.repairStreakWithPies(yesterday.toString(), restoredStreakDays = repairedStreakPreview)
                         }
                     },
                 )
@@ -273,65 +324,276 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     GameDetailScreen(
                         game = s.game, rating = rating, sessions = sessions,
                         onBack = { screen = Screen.Main() },
-                        onStart = { tier -> screen = Screen.Game(tier, game = s.game) },
+                        onStart = { tier ->
+                            screen = Screen.Game(tier, game = s.game, difficulty = difficulty)
+                        },
                         gameCount = gameCount, gameWins = gameWins,
                         gameBestScore = gameBestScore, gameBestCorrect = gameBestCorrect,
+                        difficulty = difficulty,
+                        onDifficultyChange = { onDifficultyChange(it) },
+                        gamesPlayed = gamesPlayed, totalWins = totalWins,
                     )
                 }
                 is Screen.Game -> if (s.game in PUZZLE_GAMES) PuzzleGameScreen(
-                    game = s.game, tier = s.tier, rating = rating, gamesPlayed = ratingState?.gamesPlayed ?: 0,
-                    settings = settings,
-                    onFinish = { outcome -> scope.launch { screen = Screen.Result(recordBout(repo, outcome, ratingState)) } },
-                    difficultyRating = difficultyRatingFor(s.game),
-                ) else if (s.game != "sprint") BlitzGameScreen(
-                    game = s.game, tier = s.tier, rating = rating, gamesPlayed = ratingState?.gamesPlayed ?: 0,
-                    settings = settings,
-                    weakPresets = if (s.game == "ability") weakAbilityPresets else emptySet(),
-                    onFinish = { outcome -> scope.launch { screen = Screen.Result(recordBout(repo, outcome, ratingState)) } },
-                    difficultyRating = difficultyRatingFor(s.game),
-                ) else GameScreen(
-                    tier = s.tier, placement = s.placement, rating = rating,
-                    placementGames = ratingState?.placementGames ?: 0,
-                    gamesPlayed = ratingState?.gamesPlayed ?: 0,
+                    game = s.game, tier = s.tier, rating = rating, gamesPlayed = gamesPlayed,
                     settings = settings,
                     onFinish = { outcome ->
                         scope.launch {
-                            val recorded = recordBout(repo, outcome, ratingState)
+                            screen = Screen.Result(
+                                recordBout(repo, outcome, ratingState, s.difficulty, placementWins),
+                            )
+                        }
+                    },
+                    difficultyRating = difficultyRatingFor(s.game),
+                    difficulty = s.difficulty,
+                ) else if (s.game != "sprint") BlitzGameScreen(
+                    game = s.game, tier = s.tier, rating = rating, gamesPlayed = gamesPlayed,
+                    settings = settings,
+                    weakPresets = if (s.game == "ability") weakAbilityPresets else emptySet(),
+                    onFinish = { outcome ->
+                        scope.launch {
+                            screen = Screen.Result(
+                                recordBout(repo, outcome, ratingState, s.difficulty, placementWins),
+                            )
+                        }
+                    },
+                    difficultyRating = difficultyRatingFor(s.game),
+                    difficulty = s.difficulty,
+                ) else GameScreen(
+                    tier = s.tier, placement = s.placement, rating = rating,
+                    placementGames = placementGamesDone,
+                    gamesPlayed = gamesPlayed,
+                    settings = settings,
+                    onFinish = { outcome ->
+                        scope.launch {
+                            val recorded = recordBout(
+                                repo, outcome, ratingState, s.difficulty, placementWins,
+                            )
                             screen = Screen.Result(recorded)
                         }
                     },
                     onQuitToHome = { screen = Screen.Main() },
-                    difficultyRating = difficultyRatingFor(s.game),
+                    // Placement content follows the overall rating directly;
+                    // Arena Sprint uses the category + difficulty content rating.
+                    difficultyRating = if (s.placement) rating else difficultyRatingFor(s.game),
+                    difficulty = s.difficulty,
                 )
                 is Screen.Result -> ResultScreen(
                     bout = s.bout, name = name,
                     onRematch = {
                         val continuingPlacement = s.bout.placement && s.bout.placementGamesAfter < Rating.PLACEMENT_GAMES
                         val nextTier = if (continuingPlacement) {
-                            val updatedWins = placementWins
-                            placementTierForWins(s.bout.ratingAfter, updatedWins)
+                            // Row 2: wins step up, losses relieve back down.
+                            placementTier(s.bout.placementWinsAfter, s.bout.placementLossesAfter)
                         } else {
                             s.bout.bot.tier
                         }
-                        screen = Screen.Game(nextTier, placement = continuingPlacement, game = s.bout.gameType)
+                        screen = Screen.Game(
+                            nextTier, placement = continuingPlacement, game = s.bout.gameType,
+                            difficulty = if (continuingPlacement) BoutDifficulty.STANDARD
+                                else s.bout.difficulty,
+                        )
                     },
                     onHome = { screen = Screen.Main() },
                 )
+                Screen.Drills -> DrillsScreen(repo, settings, onBack = { screen = Screen.Main() })
             }
         }
     }
 }
 
-/** Placement escalates: each placement win raises the next bot tier. */
-internal fun placementTier(rating: Int, sessions: List<GameSession>): Int {
-    val wins = sessions.count { it.mode == "placement" && it.result == SessionResults.WIN }
-    return placementTierForWins(rating, wins)
+/**
+ * Placement opponent (row 2): game 1 vs Tier 1 Chotu, a win steps the next
+ * bot up, a loss (or draw) relieves it back down — never the old ratchet
+ * that punished winning and never relieved losing.
+ */
+internal fun placementTierFromSessions(sessions: List<GameSession>): Int {
+    val placement = sessions.filter { it.mode == "placement" }
+    val wins = placement.count { it.result == SessionResults.WIN }
+    val losses = placement.count { it.result != SessionResults.WIN }
+    return placementTier(wins, losses)
 }
 
-internal fun placementTierForWins(rating: Int, placementWins: Int): Int =
-    (Rating.recommendedBotTier(rating) + placementWins.coerceAtLeast(0)).coerceIn(1, 8)
+/** Recommended base tier before the difficulty offset (row 3 warm-up). */
+internal fun recommendedBaseTier(
+    rating: Int, gamesPlayed: Int, wins: Int, difficulty: BoutDifficulty,
+): Int = if (difficulty == BoutDifficulty.HARD) {
+    Rating.recommendedBotTier(rating)
+} else {
+    WarmUp.recommendedTier(rating, gamesPlayed, wins)
+}
 
-private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: RatingState?): BoutOutcome {
+/** True when the warm-up rule actually stepped the default opponent down. */
+internal fun isWarmUpOpponent(
+    rating: Int, gamesPlayed: Int, wins: Int, difficulty: BoutDifficulty,
+): Boolean = difficulty != BoutDifficulty.HARD &&
+    WarmUp.applies(gamesPlayed, wins) &&
+    WarmUp.recommendedTier(rating, gamesPlayed, wins) < Rating.recommendedBotTier(rating)
+
+/** Default bot tier for a bout at [difficulty] (manual picks bypass this). */
+internal fun defaultBoutTier(
+    rating: Int, gamesPlayed: Int, wins: Int, difficulty: BoutDifficulty,
+): Int = difficulty.adjustedTier(recommendedBaseTier(rating, gamesPlayed, wins, difficulty))
+
+// ---------------------------------------------------------------------------
+// Visual-first helpers: icon + number, rival ladder. Words stay 1–3.
+// ---------------------------------------------------------------------------
+
+/** Glyph + big number chip. The unit of information in the redesign. */
+@Composable
+private fun IconNumber(
+    kind: GlyphKind,
+    text: String,
+    tint: Color = MidnightArena.Text,
+    modifier: Modifier = Modifier,
+    glyphSize: androidx.compose.ui.unit.Dp = 22.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 18.sp,
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(MidnightArena.Card.copy(alpha = 0.85f))
+            .border(1.dp, MidnightArena.Border, RoundedCornerShape(50))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .semantics { contentDescription = text },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Glyph(kind = kind, modifier = Modifier.size(glyphSize))
+        Spacer(Modifier.width(7.dp))
+        Text(text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+            fontSize = fontSize, color = tint)
+    }
+}
+
+/** Bare glyph + number, no chip chrome (inside cards). */
+@Composable
+private fun GlyphNumber(
+    kind: GlyphKind,
+    text: String,
+    tint: Color = MidnightArena.Text,
+    glyphSize: androidx.compose.ui.unit.Dp = 26.dp,
+    fontSize: androidx.compose.ui.unit.TextUnit = 24.sp,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Glyph(kind = kind, modifier = Modifier.size(glyphSize))
+        Spacer(Modifier.width(6.dp))
+        Text(text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+            fontSize = fontSize, color = tint)
+    }
+}
+
+/**
+ * The 8 computer rivals as a visual ladder. [selectedTier] is ringed;
+ * rivals above [lockedAboveTier] render as locked silhouettes (tease only,
+ * still tappable when [onPick] is set — manual pick is never blocked).
+ */
+@Composable
+private fun RivalLadderRow(
+    selectedTier: Int,
+    modifier: Modifier = Modifier,
+    avatarSize: androidx.compose.ui.unit.Dp = 52.dp,
+    lockedAboveTier: Int = 8,
+    showNames: Boolean = true,
+    onPick: ((Int) -> Unit)? = null,
+) {
+    LazyRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp),
+    ) {
+        items(BotProfile.TIERS) { rival ->
+            val selected = rival.tier == selectedTier
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(
+                        if (selected) MidnightArena.Lime.copy(alpha = 0.12f)
+                        else Color.Transparent,
+                    )
+                    .border(
+                        if (selected) 2.dp else 1.dp,
+                        if (selected) MidnightArena.Lime else MidnightArena.Border,
+                        RoundedCornerShape(20.dp),
+                    )
+                    .then(
+                        if (onPick != null) Modifier.clickable(role = Role.RadioButton) {
+                            onPick(rival.tier)
+                        } else Modifier,
+                    )
+                    .semantics {
+                        semanticsSelected = selected
+                        contentDescription = "Rival ${rival.name}" +
+                            if (rival.tier > lockedAboveTier) ", locked" else ""
+                    }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                RivalAvatar(
+                    tier = rival.tier,
+                    modifier = Modifier.size(avatarSize),
+                    mood = if (selected) RivalMood.FIERCE else RivalMood.NEUTRAL,
+                    locked = rival.tier > lockedAboveTier,
+                )
+                if (showNames) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        rival.name,
+                        color = if (selected) MidnightArena.Lime else MidnightArena.Muted,
+                        fontWeight = FontWeight.Bold, fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Short quest label + glyph, keyed by stored quest id. */
+private fun questGlyph(questId: String): GlyphKind = when {
+    questId.startsWith("win") -> GlyphKind.TROPHY
+    questId.startsWith("seedhi") -> GlyphKind.PATH
+    questId.startsWith("sprint") -> GlyphKind.TARGET
+    else -> GlyphKind.BOLT
+}
+
+private fun questShortLabel(questId: String, target: Int): String = when {
+    questId.startsWith("win") -> "Win $target"
+    questId.startsWith("seedhi") -> "Seedhi $target"
+    questId.startsWith("sprint") -> "1500+"
+    else -> "Play $target"
+}
+
+private fun difficultyGlyph(difficulty: BoutDifficulty): GlyphKind = when (difficulty) {
+    BoutDifficulty.EASY -> GlyphKind.LEAF
+    BoutDifficulty.STANDARD -> GlyphKind.BALANCE
+    BoutDifficulty.HARD -> GlyphKind.FLAME
+}
+
+private suspend fun recordBout(
+    repo: PiRepository,
+    o: BoutOutcome,
+    before: RatingState?,
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    placementWinsBefore: Int = 0,
+): BoutOutcome {
+    // Easy variety: the game screens compute the raw rating delta; the
+    // chosen difficulty adjusts it here (Easy defeat = 0) and scales Pies.
+    val rawDelta = o.ratingAfter - o.ratingBefore
+    val adjustedRatingAfter = if (o.rated) {
+        o.ratingBefore + difficulty.adjustRatingDelta(rawDelta.toDouble()).roundToInt()
+    } else {
+        o.ratingAfter
+    }
+    val basePies = when (o.result) {
+        SessionResults.WIN -> Economy.winPies(o.bot.tier)
+        SessionResults.DRAW -> Economy.DRAW_PIES
+        else -> Economy.LOSS_PIES
+    }
+    val piesAwarded = if (o.rated) difficulty.adjustPies(basePies) else 0
+    val placementWinsAfter = placementWinsBefore +
+        if (o.placement && o.rated && o.result == SessionResults.WIN) 1 else 0
+    val placementGamesAfterCount = (before?.placementGames ?: 0) +
+        (if (o.placement && o.rated) 1 else 0)
+    val placementLossesAfter = (placementGamesAfterCount - placementWinsAfter).coerceAtLeast(0)
     val today = DateKeys.today()
     val now = System.currentTimeMillis()
     val session = GameSession(
@@ -340,7 +602,7 @@ private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: Ratin
         botTier = o.bot.tier,
         startedAt = if (o.startedAt > 0L) o.startedAt else now - 60_000L,
         endedAt = now, score = o.score, botScore = o.botScore,
-        result = o.result, ratingBefore = o.ratingBefore, ratingAfter = o.ratingAfter,
+        result = o.result, ratingBefore = o.ratingBefore, ratingAfter = adjustedRatingAfter,
         seed = if (o.seed != 0L) o.seed else o.sessionId.hashCode().toLong(),
         correctCount = o.correct, totalCount = o.attempted,
     )
@@ -360,7 +622,7 @@ private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: Ratin
     val gamesPlayedAfter = (before?.gamesPlayed ?: 0) + if (o.rated) 1 else 0
     val newRating = RatingState(
         scope = RatingScopes.OVERALL,
-        value = if (o.rated) o.ratingAfter else (before?.value ?: o.ratingBefore),
+        value = if (o.rated) adjustedRatingAfter else (before?.value ?: o.ratingBefore),
         gamesPlayed = gamesPlayedAfter,
         placementDone = (before?.placementDone ?: false) || placementGamesAfter >= Rating.PLACEMENT_GAMES,
         placementGames = placementGamesAfter,
@@ -379,19 +641,40 @@ private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: Ratin
             SessionResults.DRAW -> 0.5
             else -> 0.0
         }
+        // Row 4: seed/cap from overall, K from overall games (no per-category
+        // K=40 re-arm), same difficulty adjustment as the overall delta.
+        val overallBefore = before ?: RatingState(
+            scope = RatingScopes.OVERALL, value = o.ratingBefore,
+            gamesPlayed = 0, placementDone = true, placementGames = 0,
+        )
+        val catBase = if (catBefore.gamesPlayed == 0) {
+            PiRepository.categoryDifficultyRating(o.ratingBefore, catBefore.value)
+        } else {
+            catBefore.value
+        }
+        val catDelta = PiRepository.categoryRatingDelta(
+            catBefore, overallBefore, o.bot.rating, fraction,
+        )
         catBefore.copy(
-            value = Rating.newRating(catBefore.value, o.bot.rating, catBefore.gamesPlayed, fraction),
+            value = (catBase + difficulty.adjustRatingDelta(catDelta).roundToInt())
+                .coerceAtLeast(Rating.MIN_RATING),
             gamesPlayed = catBefore.gamesPlayed + 1,
             placementDone = true,
         )
     } else null
     val piesAwards = mutableListOf<LedgerAward>()
-    if (o.rated && o.result == SessionResults.WIN) {
-        piesAwards += LedgerAward(Economy.sessionWinKey(o.sessionId), Economy.winPies(o.bot.tier), "win", o.sessionId)
+    if (o.rated && piesAwarded > 0) {
+        // Row 18: losses/draws pay too; same idempotent session key.
+        val reason = when (o.result) {
+            SessionResults.WIN -> "win"
+            SessionResults.DRAW -> "draw"
+            else -> "loss"
+        }
+        piesAwards += LedgerAward(Economy.sessionWinKey(o.sessionId), piesAwarded, reason, o.sessionId)
     }
     val bandBefore = Rating.bandFor(o.ratingBefore).name
-    val bandAfter = Rating.bandFor(o.ratingAfter).name
-    if (o.rated && bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) {
+    val bandAfter = Rating.bandFor(adjustedRatingAfter).name
+    if (o.rated && bandAfter != bandBefore && adjustedRatingAfter > o.ratingBefore) {
         piesAwards += LedgerAward(Economy.tierUpKey(bandAfter), Economy.TIER_UP_PIES, "tier_up", bandAfter)
     }
     if (o.placement && o.rated && placementGamesAfter >= Rating.PLACEMENT_GAMES) {
@@ -408,7 +691,7 @@ private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: Ratin
                 o.result == SessionResults.WIN,
                 o.gameType == "sprint" && o.score >= DailyQuests.SPRINT_QUEST_SCORE,
             )
-            if (bandAfter != bandBefore && o.ratingAfter > o.ratingBefore) repo.awardBadge("band:$bandAfter")
+            if (bandAfter != bandBefore && adjustedRatingAfter > o.ratingBefore) repo.awardBadge("band:$bandAfter")
             // Streak milestone pies (once per milestone day count, keyed) including shielded days!
             val rows = repo.streakDays.first()
             val qualified = rows.filter { it.qualified }
@@ -429,69 +712,96 @@ private suspend fun recordBout(repo: PiRepository, o: BoutOutcome, before: Ratin
             if (streakNow >= 7) repo.awardBadge("streak-7")
             if (streakNow >= 30) repo.awardBadge("streak-30")
             if (o.bot.tier >= 7 && o.result == SessionResults.WIN) repo.awardBadge("giant-slayer")
-            return o.copy(placementGamesAfter = placementGamesAfter, streakDays = streakNow)
+            return o.copy(
+                ratingAfter = adjustedRatingAfter, piesEarned = piesAwarded,
+                difficulty = difficulty,
+                placementGamesAfter = placementGamesAfter, streakDays = streakNow,
+                placementWinsAfter = placementWinsAfter,
+                placementLossesAfter = placementLossesAfter,
+            )
         }
-        return o.copy(placementGamesAfter = placementGamesAfter)
+        return o.copy(
+            ratingAfter = adjustedRatingAfter, piesEarned = piesAwarded,
+            difficulty = difficulty, placementGamesAfter = placementGamesAfter,
+            placementWinsAfter = placementWinsAfter,
+            placementLossesAfter = placementLossesAfter,
+        )
     }
-    return o.copy(placementGamesAfter = placementGamesAfter)
+    return o.copy(
+        ratingAfter = adjustedRatingAfter, piesEarned = piesAwarded,
+        difficulty = difficulty, placementGamesAfter = placementGamesAfter,
+        placementWinsAfter = placementWinsAfter,
+        placementLossesAfter = placementLossesAfter,
+    )
 }
 
 @Composable
 internal fun WelcomeScreen(onStart: () -> Unit, onSkip: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(20.dp).statusBarsPadding()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            PiLogo(size = 44.dp)
-            Spacer(Modifier.width(12.dp))
-            Text("PI DANGAL", style = MaterialTheme.typography.titleLarge, color = MidnightArena.Text, letterSpacing = 2.sp)
-            Spacer(Modifier.weight(1f))
-            Text("Skip", color = MidnightArena.Muted, modifier = Modifier.clickable { onSkip() }.padding(8.dp))
-        }
-        Spacer(Modifier.height(48.dp))
-        Text("YOUR BRAIN.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 58.sp, lineHeight = 56.sp, color = MidnightArena.Text)
-        Row {
-            Text("YOUR ", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 58.sp, lineHeight = 56.sp, color = MidnightArena.Text)
-            Text("AKHADA.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 58.sp, lineHeight = 56.sp, color = MidnightArena.Lime)
-        }
-        Spacer(Modifier.height(16.dp))
-        Text("60-second duels against Dangal Bots. No internet. No waiting. Just you getting faster.",
-            color = MidnightArena.Muted, fontSize = 17.sp, lineHeight = 24.sp)
-        Spacer(Modifier.height(28.dp))
-        GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SectionLabel("Sprint duel")
+    Box(Modifier.fillMaxSize()) {
+        ArenaBackdrop(
+            modifier = Modifier.fillMaxSize(),
+            accent = MidnightArena.Violet,
+        )
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PiLogo(size = 40.dp)
+                Spacer(Modifier.width(10.dp))
+                Text("PI DANGAL", style = MaterialTheme.typography.titleLarge,
+                    color = MidnightArena.Text, letterSpacing = 2.sp)
                 Spacer(Modifier.weight(1f))
-                ComboChip(combo = 8)
+                Text("Skip", color = MidnightArena.Muted,
+                    modifier = Modifier.clickable { onSkip() }.padding(8.dp))
             }
-            Spacer(Modifier.height(20.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                Text("47 × 6 = ", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 56.sp, color = MidnightArena.Text)
-                Text("?", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 56.sp, color = MidnightArena.Lime)
+            Spacer(Modifier.weight(1f))
+            // The rival is the pitch: one giant computer opponent to beat.
+            RivalAvatar(
+                tier = 4,
+                modifier = Modifier.size(230.dp),
+                mood = RivalMood.FIERCE,
+            )
+            Spacer(Modifier.height(18.dp))
+            Text(
+                "Dimaag ka dangal.",
+                fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = 52.sp, lineHeight = 52.sp, color = MidnightArena.Text,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text("Beat the computer.", color = MidnightArena.Muted, fontSize = 16.sp)
+            Spacer(Modifier.height(22.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(1, 2, 3, 5, 6, 7, 8).forEach { tier ->
+                    RivalAvatar(
+                        tier = tier,
+                        modifier = Modifier.size(40.dp),
+                        mood = RivalMood.NEUTRAL,
+                        locked = tier > 5,
+                    )
+                }
             }
-            Spacer(Modifier.height(20.dp))
-            ScoreRaceBar(youScore = 12, botScore = 11, botName = "Bot")
+            Spacer(Modifier.weight(1f))
+            PrimaryCta("PLAY", onClick = onStart, modifier = Modifier.fillMaxWidth(),
+                icon = Icons.AutoMirrored.Filled.ArrowForward)
+            Spacer(Modifier.height(14.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlyphNumber(GlyphKind.CLOCK, "60s", MidnightArena.Muted, 20.dp, 17.sp)
+                GlyphNumber(GlyphKind.BOLT, "12 games", MidnightArena.Muted, 20.dp, 17.sp)
+                GlyphNumber(GlyphKind.SHIELD, "Offline", MidnightArena.Muted, 20.dp, 17.sp)
+            }
+            Spacer(Modifier.height(22.dp))
         }
-        Spacer(Modifier.height(28.dp))
-        FeatureRow(Icons.Filled.GridView, "12 games, one arena")
-        FeatureRow(Icons.Filled.SmartToy, "8 Dangal Bot tiers")
-        FeatureRow(Icons.Filled.WifiOff, "Works fully offline")
-        Spacer(Modifier.weight(1f))
-        PrimaryCta("Start playing", onClick = onStart, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(12.dp))
-        Text("Free. Offline. Your data stays on your phone.", color = MidnightArena.Faint,
-            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, fontSize = 13.sp)
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun FeatureRow(icon: ImageVector, text: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 7.dp)) {
-        Box(Modifier.size(36.dp).clip(CircleShape).background(MidnightArena.Card)
-            .border(1.dp, MidnightArena.Border, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = null, tint = MidnightArena.Lime, modifier = Modifier.size(18.dp))
-        }
-        Spacer(Modifier.width(14.dp))
-        Text(text, color = MidnightArena.Text, fontSize = 16.sp)
     }
 }
 
@@ -500,46 +810,85 @@ internal fun SetupScreen(
     onBack: () -> Unit,
     onPlayPlacement: (String, String, Int) -> Unit,
     onSkipPlacement: (String, String, Int) -> Unit,
+    onSkillSelected: (Int) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
     var name by remember { mutableStateOf("") }
     var goal by remember { mutableStateOf("memory") }
     var daily by remember { mutableIntStateOf(10) }
-    LazyColumn(Modifier.fillMaxSize().padding(20.dp).statusBarsPadding()) {
+    // Row 5: self-selected starting point. Okay (1000) is the default;
+    // Fast (1200) preserves the original harder start.
+    var skillRating by remember { mutableIntStateOf(1000) }
+    LaunchedEffect(skillRating) { onSkillSelected(skillRating) }
+    LazyColumn(
+        Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text)
+                }
                 Spacer(Modifier.weight(1f))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     repeat(3) { i ->
-                        Box(Modifier.size(if (i == 1) 28.dp else 8.dp, 8.dp).clip(RoundedCornerShape(4.dp))
+                        Box(Modifier.size(if (i == 1) 28.dp else 8.dp, 8.dp)
+                            .clip(RoundedCornerShape(4.dp))
                             .background(if (i == 1) MidnightArena.Lime else MidnightArena.Elevated))
                     }
                 }
                 Spacer(Modifier.weight(1f)); Spacer(Modifier.width(48.dp))
             }
-            Spacer(Modifier.height(20.dp))
-            Text("Find your level", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-            Spacer(Modifier.height(20.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(72.dp).clip(RoundedCornerShape(20.dp)).background(MidnightArena.Lime.copy(alpha = 0.14f))
-                        .border(1.dp, MidnightArena.Lime.copy(alpha = 0.5f), RoundedCornerShape(20.dp)),
-                        contentAlignment = Alignment.Center) {
-                        Text("5", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 44.sp, color = MidnightArena.Lime)
-                    }
-                    Spacer(Modifier.width(16.dp))
-                    Column {
-                        Text("5 placement games", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Text)
-                        Text("We calibrate your rating from Rookie to Goated. About 5 minutes.",
-                            color = MidnightArena.Muted, lineHeight = 21.sp)
+            Spacer(Modifier.height(18.dp))
+            Text("5 games.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = 48.sp, lineHeight = 48.sp, color = MidnightArena.Text)
+            Text("Find your level.", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = 48.sp, lineHeight = 48.sp, color = MidnightArena.Lime)
+            Spacer(Modifier.height(18.dp))
+            // Who you will meet: the rival ladder, Chotu first.
+            RivalLadderRow(selectedTier = 1, avatarSize = 48.dp, lockedAboveTier = 4)
+            Spacer(Modifier.height(8.dp))
+            Text("First: Chotu · Computer rival", color = MidnightArena.Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(26.dp))
+            SectionLabel("Your speed?")
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf(
+                    Triple(900, "New", GlyphKind.TURTLE),
+                    Triple(1000, "Okay", GlyphKind.RABBIT),
+                    Triple(1200, "Fast", GlyphKind.CHEETAH),
+                ).forEach { (value, label, glyph) ->
+                    val selected = skillRating == value
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(24.dp))
+                            .background(
+                                if (selected) MidnightArena.Lime.copy(alpha = 0.14f)
+                                else MidnightArena.Card,
+                            )
+                            .border(
+                                if (selected) 2.dp else 1.dp,
+                                if (selected) MidnightArena.Lime else MidnightArena.Border,
+                                RoundedCornerShape(24.dp),
+                            )
+                            .clickable(role = Role.RadioButton) { skillRating = value }
+                            .semantics {
+                                semanticsSelected = selected
+                                contentDescription = "$label at mental math"
+                            }
+                            .padding(vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Glyph(kind = glyph, modifier = Modifier.size(56.dp))
+                        Spacer(Modifier.height(8.dp))
+                        Text(label, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                            color = if (selected) MidnightArena.Lime else MidnightArena.Text)
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(26.dp))
             OutlinedTextField(
                 value = name, onValueChange = { name = it.take(24) },
-                label = { Text("Your name (optional)") }, singleLine = true,
+                label = { Text("Name (optional)") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = MidnightArena.Text, unfocusedTextColor = MidnightArena.Text,
@@ -547,70 +896,148 @@ internal fun SetupScreen(
                     focusedLabelColor = MidnightArena.Lime, unfocusedLabelColor = MidnightArena.Muted,
                 ),
             )
-            Spacer(Modifier.height(24.dp))
-            SectionLabel("Primary focus")
+            Spacer(Modifier.height(26.dp))
+            SectionLabel("Focus")
             Spacer(Modifier.height(10.dp))
-        }
-        items(listOf(
-            Triple("speed", Icons.Filled.Calculate, "Get faster at math"),
-            Triple("memory", Icons.Filled.Psychology, "Sharpen memory & logic"),
-            Triple("streak", Icons.Filled.LocalFireDepartment, "Build a daily streak"),
-        )) { (id, icon, label) ->
-            val selected = goal == id
-            GlassCard(
-                Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                borderColor = if (selected) MidnightArena.Lime else MidnightArena.Border,
-                containerColor = if (selected) MidnightArena.Lime.copy(alpha = 0.08f) else MidnightArena.Card,
-                onClick = { goal = id },
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(44.dp).clip(CircleShape).background(MidnightArena.Elevated), contentAlignment = Alignment.Center) {
-                        Icon(icon, null, tint = MidnightArena.Lime, modifier = Modifier.size(22.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                listOf(
+                    Triple("speed", GlyphKind.BOLT, "Speed"),
+                    Triple("memory", GlyphKind.STAR, "Memory"),
+                    Triple("streak", GlyphKind.FLAME, "Streak"),
+                ).forEach { (id, glyph, label) ->
+                    val selected = goal == id
+                    Column(
+                        Modifier.weight(1f).clip(RoundedCornerShape(24.dp))
+                            .background(
+                                if (selected) MidnightArena.Lime.copy(alpha = 0.14f)
+                                else MidnightArena.Card,
+                            )
+                            .border(
+                                if (selected) 2.dp else 1.dp,
+                                if (selected) MidnightArena.Lime else MidnightArena.Border,
+                                RoundedCornerShape(24.dp),
+                            )
+                            .clickable(role = Role.RadioButton) { goal = id }
+                            .semantics { semanticsSelected = selected }
+                            .padding(vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Glyph(kind = glyph, modifier = Modifier.size(40.dp))
+                        Spacer(Modifier.height(6.dp))
+                        Text(label, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                            color = if (selected) MidnightArena.Lime else MidnightArena.Text)
                     }
-                    Spacer(Modifier.width(14.dp))
-                    Text(label, color = MidnightArena.Text, fontSize = 17.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
-                    Spacer(Modifier.weight(1f))
-                    if (selected) Icon(Icons.Filled.CheckCircle, null, tint = MidnightArena.Lime)
                 }
             }
-        }
-        item {
-            Spacer(Modifier.height(20.dp))
-            SectionLabel("Daily goal")
+            Spacer(Modifier.height(26.dp))
+            SectionLabel("Daily")
             Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(MidnightArena.Card)
-                .border(1.dp, MidnightArena.Border, RoundedCornerShape(50)).padding(4.dp)) {
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(MidnightArena.Card)
+                    .border(1.dp, MidnightArena.Border, RoundedCornerShape(50)).padding(4.dp),
+            ) {
                 listOf(5, 10, 20).forEach { mins ->
-                    Box(Modifier.weight(1f).clip(RoundedCornerShape(50))
-                        .background(if (daily == mins) MidnightArena.Lime else Color.Transparent)
-                        .clickable { daily = mins }.padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                        Text("$mins min", color = if (daily == mins) MidnightArena.OnPrimary else MidnightArena.Muted,
+                    Box(
+                        Modifier.weight(1f).clip(RoundedCornerShape(50))
+                            .background(if (daily == mins) MidnightArena.Lime else Color.Transparent)
+                            .clickable(role = Role.RadioButton) { daily = mins }
+                            .semantics {
+                                semanticsSelected = daily == mins
+                                contentDescription = "$mins minutes a day"
+                            }
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("$mins min",
+                            color = if (daily == mins) MidnightArena.OnPrimary else MidnightArena.Muted,
                             fontWeight = FontWeight.Bold)
                     }
                 }
             }
-            Spacer(Modifier.height(24.dp))
-            SectionLabel("Rating ladder")
-            Spacer(Modifier.height(10.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    listOf("Rookie", "Amateur", "Expert", "Master", "Goated").forEachIndexed { i, label ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(if (i == 4) Icons.Filled.Diamond else Icons.Filled.Shield, null,
-                                tint = if (i == 4) MidnightArena.Lime else MidnightArena.Faint)
-                            Text(label, color = if (i == 4) MidnightArena.Lime else MidnightArena.Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(32.dp))
+            PrimaryCta("PLAY", onClick = { onPlayPlacement(name.trim(), goal, daily) },
+                modifier = Modifier.fillMaxWidth(),
+                icon = Icons.AutoMirrored.Filled.ArrowForward)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "Skip · start ${"%,d".format(skillRating)}",
+                color = MidnightArena.Muted,
+                modifier = Modifier.fillMaxWidth()
+                    .clickable { onSkipPlacement(name.trim(), goal, daily) }.padding(10.dp),
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/**
+ * Easy / Standard / Hard segmented control: glyph + one word, trade-offs
+ * as icon + number chips underneath (shield = no rating loss, coin =
+ * Pies multiplier). Honest numbers, no sentences.
+ */
+@Composable
+internal fun DifficultySelector(
+    difficulty: BoutDifficulty,
+    onDifficultyChange: (BoutDifficulty) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                .background(MidnightArena.Card)
+                .border(1.dp, MidnightArena.Border, RoundedCornerShape(20.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            BoutDifficulty.entries.forEach { option ->
+                val selected = option == difficulty
+                Column(
+                    Modifier.weight(1f).heightIn(min = 56.dp).clip(RoundedCornerShape(16.dp))
+                        .background(if (selected) MidnightArena.Lime else Color.Transparent)
+                        .clickable(role = Role.RadioButton) { onDifficultyChange(option) }
+                        .semantics {
+                            semanticsSelected = selected
+                            contentDescription = when (option) {
+                                BoutDifficulty.EASY ->
+                                    "Easy. Gentler rival, no rating loss, fewer Pies."
+                                BoutDifficulty.STANDARD ->
+                                    "Standard. Full Pies and rating."
+                                BoutDifficulty.HARD ->
+                                    "Hard. Stronger rival, bonus Pies and rating."
+                            }
                         }
-                    }
+                        .padding(vertical = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Glyph(kind = difficultyGlyph(option), modifier = Modifier.size(26.dp))
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        option.label, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+                        color = if (selected) MidnightArena.OnPrimary else MidnightArena.Muted,
+                    )
                 }
             }
-            Spacer(Modifier.height(28.dp))
-            PrimaryCta("Play placement game 1", onClick = { onPlayPlacement(name.trim(), goal, daily) },
-                modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(10.dp))
-            Text("Skip placement — start at 1,200", color = MidnightArena.Muted,
-                modifier = Modifier.fillMaxWidth().clickable { onSkipPlacement(name.trim(), goal, daily) }.padding(10.dp),
-                textAlign = TextAlign.Center)
-            Spacer(Modifier.height(24.dp))
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when (difficulty) {
+                BoutDifficulty.EASY -> {
+                    IconNumber(GlyphKind.SHIELD, "No loss", MidnightArena.Cyan)
+                    IconNumber(GlyphKind.COIN, "×0.6", MidnightArena.Gold)
+                }
+                BoutDifficulty.STANDARD -> {
+                    IconNumber(GlyphKind.COIN, "×1", MidnightArena.Gold)
+                    IconNumber(GlyphKind.TROPHY, "Full rating", MidnightArena.Text)
+                }
+                BoutDifficulty.HARD -> {
+                    IconNumber(GlyphKind.FLAME, "Stronger", MidnightArena.Rose)
+                    IconNumber(GlyphKind.COIN, "×1.25", MidnightArena.Gold)
+                }
+            }
         }
     }
 }
@@ -633,6 +1060,9 @@ internal fun MainShell(
     canRepairStreak: Boolean = false,
     repairedStreakPreview: Int = 0,
     onRepairStreak: () -> Unit = {},
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    onDifficultyChange: (BoutDifficulty) -> Unit = {},
+    onDrills: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val shellScope = rememberCoroutineScope()
@@ -689,6 +1119,10 @@ internal fun MainShell(
                     canRepairStreak = canRepairStreak,
                     repairedStreakPreview = repairedStreakPreview,
                     onRepairStreak = onRepairStreak,
+                    difficulty = difficulty,
+                    onDifficultyChange = onDifficultyChange,
+                    totalWins = totalWins,
+                    onDrills = onDrills,
                 )
                 Tab.SEEDHI -> SeedhiScreen(repo, seedhiProgress, pies, settings)
                 Tab.PROGRESS -> ProgressScreen(
@@ -696,6 +1130,8 @@ internal fun MainShell(
                     totalSessions = totalSessions, totalWins = totalWins,
                     totalCorrect = totalCorrect, totalAttempted = totalAttempted,
                     ratings = ratings,
+                    streak = streak,
+                    badges = badges,
                 )
                 Tab.PROFILE -> ProfileScreen(
                     name, rating, pies, xp, streak, shields, sessions, badges, settings,
@@ -706,6 +1142,7 @@ internal fun MainShell(
                     totalSessions = totalSessions,
                     canRepairStreak = canRepairStreak,
                     onRepairStreak = onRepairStreak,
+                    repairedStreakPreview = repairedStreakPreview,
                 )
             }
         }
@@ -722,225 +1159,368 @@ internal fun HomeScreen(
     canRepairStreak: Boolean = false,
     repairedStreakPreview: Int = 0,
     onRepairStreak: () -> Unit = {},
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    onDifficultyChange: (BoutDifficulty) -> Unit = {},
+    totalWins: Int = sessions.count { it.result == SessionResults.WIN },
+    onDrills: () -> Unit = {},
 ) {
-    val bot = BotProfile.forTier(Rating.recommendedBotTier(rating))
-    val greeting = when (LocalTime.now().hour) { in 5..11 -> "Morning"; in 12..16 -> "Afternoon"; else -> "Evening" }
+    val gamesPlayed = ratingState?.gamesPlayed ?: 0
+    val bot = BotProfile.forTier(defaultBoutTier(rating, gamesPlayed, totalWins, difficulty))
+    val warmUp = isWarmUpOpponent(rating, gamesPlayed, totalWins, difficulty)
     val placementLeft = Rating.PLACEMENT_GAMES - (ratingState?.placementGames ?: 0)
     val placementPending = ratingState != null && !ratingState.placementDone && placementLeft in 1..Rating.PLACEMENT_GAMES &&
         (ratingState.placementGames > 0 || sessions.isEmpty())
+    val placementDone = Rating.PLACEMENT_GAMES - placementLeft
+    val bestSprint = sessions.filter { it.gameType == "sprint" }.maxOfOrNull { it.score }
+    val nextRival = if (bot.tier < 8) BotProfile.forTier(bot.tier + 1) else null
+    // Honest tease progress: rating position between this rival's anchor
+    // and the next rival's anchor.
+    val nextRivalFraction = if (nextRival != null) {
+        ((rating - bot.rating).toFloat() / (nextRival.rating - bot.rating))
+            .coerceIn(0f, 1f)
+    } else 1f
     LazyColumn(state = listState ?: rememberLazyListState(),
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
+            // Top strip: icon + number only.
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("$greeting, $name", color = MidnightArena.Muted, fontSize = 16.sp)
-                    Text("Aaj ka dangal?", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        fontSize = 34.sp, color = MidnightArena.Text)
-                }
-                PlayerMedallion(initials = name.take(2).uppercase().ifBlank { "π" }, size = 52.dp)
+                PlayerMedallion(initials = name.take(2).uppercase().ifBlank { "π" }, size = 44.dp)
+                Spacer(Modifier.width(10.dp))
+                IconNumber(GlyphKind.FLAME, streak.toString(), MidnightArena.Lime)
+                Spacer(Modifier.width(8.dp))
+                IconNumber(GlyphKind.COIN, "%,d".format(pies), MidnightArena.Gold)
+                Spacer(Modifier.weight(1f))
+                IconNumber(GlyphKind.TROPHY, "%,d".format(rating), MidnightArena.Text)
             }
             Spacer(Modifier.height(16.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { StatChip(text = if (streak == 1) "1 day" else "$streak days",
-                    icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime) }
-                item { PiesChip(amount = pies) }
-                item { RatingChip(rating = rating, label = Rating.bandFor(rating).name) }
-            }
-            Spacer(Modifier.height(20.dp))
             if (canRepairStreak) {
-                val repairCost = Economy.STREAK_REPAIR_COST_PIES
+                val repairCost = Economy.streakRepairCost(maxOf(streak, repairedStreakPreview))
                 val canAfford = pies >= repairCost
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Gold) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Gold)
+                        Glyph(kind = GlyphKind.FLAME, modifier = Modifier.size(40.dp))
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Missed yesterday?", fontWeight = FontWeight.Bold,
+                            Text("Yesterday missed", fontWeight = FontWeight.Bold,
                                 fontSize = 19.sp, color = MidnightArena.Text)
-                            Text(
-                                if (repairedStreakPreview > 1)
-                                    "Repair yesterday to restore your $repairedStreakPreview-day streak."
-                                else
-                                    "Repair yesterday to keep your streak alive.",
-                                color = MidnightArena.Muted, fontSize = 13.sp,
+                            GlyphNumber(GlyphKind.FLAME, "$repairedStreakPreview days",
+                                MidnightArena.Muted, 18.dp, 16.sp)
+                        }
+                        TextButton(onClick = onRepairStreak, enabled = canAfford) {
+                            GlyphNumber(
+                                GlyphKind.COIN, repairCost.toString(),
+                                if (canAfford) MidnightArena.Gold else MidnightArena.Faint,
+                                20.dp, 18.sp,
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    PrimaryCta(
-                        text = if (canAfford) "Repair streak · $repairCost Pies" else "Need $repairCost Pies to repair",
-                        onClick = onRepairStreak,
-                        enabled = canAfford,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
             }
             val atRisk = streakAtRisk ?: (streak > 0 && !sessions.any {
                 java.time.Instant.ofEpochMilli(it.endedAt).atZone(java.time.ZoneId.systemDefault()).toLocalDate() == LocalDate.now()
             })
             if (streak > 0 && atRisk && LocalTime.now().hour >= 17) {
-                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Rose) {
+                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Rose,
+                    onClick = onSprint) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Rose)
+                        Glyph(kind = GlyphKind.FLAME, modifier = Modifier.size(40.dp))
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("$streak-day streak at risk", fontWeight = FontWeight.Bold,
-                                fontSize = 19.sp, color = MidnightArena.Text)
-                            Text("One bout today keeps the flame alive. No guilt — just a nudge.",
-                                color = MidnightArena.Muted, fontSize = 13.sp)
-                        }
+                        Text("$streak-day flame. 60s saves it.",
+                            fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                            color = MidnightArena.Text, modifier = Modifier.weight(1f))
+                        Icon(Icons.Filled.PlayCircle, "Play", tint = MidnightArena.Lime,
+                            modifier = Modifier.size(34.dp))
                     }
-                    Spacer(Modifier.height(12.dp))
-                    PrimaryCta("Save the streak · 60s", onClick = onSprint, modifier = Modifier.fillMaxWidth())
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
             }
             if (placementPending) {
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Violet) {
-                    SectionLabel("Placement", color = MidnightArena.Violet)
-                    Spacer(Modifier.height(8.dp))
-                    Text("$placementLeft placement ${if (placementLeft == 1) "game" else "games"} left",
-                        fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Text)
-                    Text("Finish calibration to lock your rating band.", color = MidnightArena.Muted)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RivalAvatar(tier = bot.tier, modifier = Modifier.size(64.dp),
+                            mood = RivalMood.FIERCE)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Find your level", fontWeight = FontWeight.Bold,
+                                fontSize = 20.sp, color = MidnightArena.Text)
+                            Spacer(Modifier.height(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                repeat(Rating.PLACEMENT_GAMES) { i ->
+                                    Box(
+                                        Modifier.size(12.dp).clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    i < placementDone -> MidnightArena.Lime
+                                                    i == placementDone -> MidnightArena.Violet
+                                                    else -> MidnightArena.Elevated
+                                                },
+                                            ),
+                                    )
+                                }
+                            }
+                        }
+                        Text("$placementDone/5", fontFamily = BarlowCondensed,
+                            fontWeight = FontWeight.Bold, fontSize = 26.sp,
+                            color = MidnightArena.Text)
+                    }
                     Spacer(Modifier.height(14.dp))
-                    PrimaryCta("Continue placement", onClick = onPlacement, modifier = Modifier.fillMaxWidth())
+                    PrimaryCta("PLAY", onClick = onPlacement, modifier = Modifier.fillMaxWidth())
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
             }
-            // Today's duel hero
-            GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp) {
-                Row {
-                    SectionLabel("Today's duel", color = MidnightArena.Lime)
+            // ONE hero: the rival to beat.
+            GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp,
+                contentPadding = PaddingValues(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("Sprint · 60s", color = MidnightArena.Lime)
                     Spacer(Modifier.weight(1f))
-                    Text("Sprint · 60s", color = MidnightArena.Muted, fontSize = 13.sp)
+                    if (warmUp) IconNumber(GlyphKind.LEAF, "Warm-up", MidnightArena.Cyan,
+                        glyphSize = 18.dp, fontSize = 15.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    ArenaBackdrop(
+                        modifier = Modifier.fillMaxWidth().height(210.dp)
+                            .clip(RoundedCornerShape(24.dp)),
+                        accent = MidnightArena.Lime,
+                    )
+                    RivalAvatar(tier = bot.tier, modifier = Modifier.size(190.dp),
+                        mood = RivalMood.FIERCE)
                 }
                 Spacer(Modifier.height(12.dp))
-                Text("SPRINT VS ${bot.name.uppercase()}", fontFamily = BarlowCondensed,
-                    fontWeight = FontWeight.Bold, fontSize = 36.sp, color = MidnightArena.Text)
-                Text("${bot.name} · Tier ${bot.tier} · rating ${bot.rating}", color = MidnightArena.Muted)
-                Spacer(Modifier.height(20.dp))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        PlayerMedallion(initials = name.take(2).uppercase().ifBlank { "π" }, size = 76.dp)
-                        Spacer(Modifier.height(6.dp)); Text(name, color = MidnightArena.Muted)
-                    }
-                    Text("VS", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        fontSize = 30.sp, color = MidnightArena.Faint)
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        BotMedallion(tier = bot.tier, size = 76.dp, selected = true)
-                        Spacer(Modifier.height(6.dp)); Text(bot.name, color = MidnightArena.Muted)
+                Text(
+                    "Beat ${bot.name}",
+                    fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    fontSize = 44.sp, lineHeight = 44.sp, color = MidnightArena.Text,
+                    modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StrengthFlames(tier = bot.tier, modifier = Modifier.height(24.dp))
+                    Spacer(Modifier.width(14.dp))
+                    if (bestSprint != null) {
+                        GlyphNumber(GlyphKind.TARGET, "Best %,d".format(bestSprint),
+                            MidnightArena.Muted, 20.dp, 17.sp)
+                    } else {
+                        GlyphNumber(GlyphKind.TROPHY, "%,d".format(bot.rating),
+                            MidnightArena.Muted, 20.dp, 17.sp)
                     }
                 }
-                Spacer(Modifier.height(20.dp))
-                PrimaryCta("Play now · 60s", onClick = onSprint, modifier = Modifier.fillMaxWidth(),
+                Spacer(Modifier.height(16.dp))
+                DifficultySelector(difficulty, onDifficultyChange)
+                Spacer(Modifier.height(16.dp))
+                PrimaryCta("PLAY", onClick = onSprint, modifier = Modifier.fillMaxWidth(),
                     icon = Icons.AutoMirrored.Filled.ArrowForward)
+                if (nextRival != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RivalAvatar(tier = nextRival.tier, modifier = Modifier.size(48.dp),
+                            mood = RivalMood.NEUTRAL, locked = true)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Next: ${nextRival.name}", color = MidnightArena.Muted,
+                                fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Spacer(Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { nextRivalFraction },
+                                modifier = Modifier.fillMaxWidth().height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = MidnightArena.Violet,
+                                trackColor = MidnightArena.Elevated,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Glyph(kind = GlyphKind.LOCK, modifier = Modifier.size(22.dp))
+                    }
+                }
             }
             Spacer(Modifier.height(16.dp))
-            // Daily quest
+            // Daily quests: three rings.
             val hasSeedhiQuest = quests.any { it.questId == DailyQuests.SEEDHI_3.id }
             val visibleQuests = if (hasSeedhiQuest) {
                 quests.filter { it.questId != DailyQuests.SPRINT_1500.id || it.progress > 0 || it.claimed }
             } else {
                 quests
             }
-            val done = visibleQuests.count { it.progress >= it.target }
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Daily quest", fontWeight = FontWeight.Bold, fontSize = 19.sp, color = MidnightArena.Text)
+                    Text("Today", fontWeight = FontWeight.Bold, fontSize = 19.sp,
+                        color = MidnightArena.Text)
                     Spacer(Modifier.weight(1f))
-                    Text("$done of ${visibleQuests.size.coerceAtLeast(3)}", color = MidnightArena.Muted)
-                    Spacer(Modifier.width(10.dp))
-                    QuestRing(progress = if (visibleQuests.isEmpty()) 0f else done.toFloat() / visibleQuests.size)
+                    GlyphNumber(GlyphKind.COIN, "+${DailyQuests.REWARD_PIES}",
+                        MidnightArena.Gold, 20.dp, 17.sp)
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(14.dp))
                 if (visibleQuests.isEmpty()) {
-                    Text("Quests load with your first bout today.", color = MidnightArena.Muted)
-                }
-                visibleQuests.forEach { q ->
-                    val def = DailyQuests.byId(q.questId)
-                    val complete = q.progress >= q.target
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
-                        Icon(if (complete) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked, null,
-                            tint = if (complete) MidnightArena.Lime else MidnightArena.Faint)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(def?.title ?: q.questId, color = if (complete) MidnightArena.Muted else MidnightArena.Text)
-                            Text("${q.progress.coerceAtMost(q.target)}/${q.target} · +${DailyQuests.REWARD_PIES} Pies",
-                                color = MidnightArena.Faint, fontSize = 12.sp)
-                        }
-                        if (complete && !q.claimed) {
-                            TextButton(onClick = { onClaimQuest(q.questId) }) {
-                                Text("Claim", color = MidnightArena.Gold, fontWeight = FontWeight.Bold)
+                    Text("Play once. Quests appear.", color = MidnightArena.Muted)
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        visibleQuests.take(3).forEach { q ->
+                            val complete = q.progress >= q.target
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                QuestRing(
+                                    fraction = if (q.target == 0) 0f
+                                        else q.progress.toFloat() / q.target,
+                                    kind = questGlyph(q.questId),
+                                    modifier = Modifier.size(76.dp),
+                                    done = complete,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(questShortLabel(q.questId, q.target),
+                                    color = MidnightArena.Text, fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp)
+                                Text("${q.progress.coerceAtMost(q.target)}/${q.target}",
+                                    color = MidnightArena.Faint, fontSize = 12.sp)
+                                if (complete && !q.claimed) {
+                                    TextButton(onClick = { onClaimQuest(q.questId) }) {
+                                        GlyphNumber(GlyphKind.COIN,
+                                            "+${DailyQuests.REWARD_PIES}",
+                                            MidnightArena.Gold, 18.dp, 16.sp)
+                                    }
+                                } else if (q.claimed) {
+                                    Icon(Icons.Filled.CheckCircle, "Claimed",
+                                        tint = MidnightArena.Lime,
+                                        modifier = Modifier.size(20.dp)
+                                            .padding(top = 4.dp))
+                                }
                             }
-                        } else if (q.claimed) {
-                            Text("Claimed", color = MidnightArena.Faint, fontSize = 12.sp)
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(16.dp))
-            GlassCard(Modifier.fillMaxWidth(), onClick = onSeedhi) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(MidnightArena.Violet.copy(alpha = 0.18f)),
-                        contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.Stairs, null, tint = MidnightArena.Violet)
+            Spacer(Modifier.height(14.dp))
+            // Seedhi + Drills visual tiles.
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                GlassCard(Modifier.weight(1f), onClick = onSeedhi) {
+                    Glyph(kind = GlyphKind.PATH, modifier = Modifier.size(52.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("Seedhi", fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                        color = MidnightArena.Text)
+                    val seedhiDef = SeedhiLadder.levelDef(seedhiLevel)
+                    Text("Level $seedhiLevel · ${seedhiDef.puzzles}",
+                        color = MidnightArena.Muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        repeat(5) { i ->
+                            PathNode(
+                                state = when {
+                                    i < (seedhiLevel - 1) % 5 -> PathNodeState.DONE
+                                    i == (seedhiLevel - 1) % 5 -> PathNodeState.CURRENT
+                                    else -> PathNodeState.LOCKED
+                                },
+                                label = "",
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                     }
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Pi Seedhi · Level $seedhiLevel", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("Queens · Tango · Zip · Sudoku Mini · Flip Match", color = MidnightArena.Muted, fontSize = 13.sp)
-                    }
-                    Icon(Icons.Filled.ChevronRight, null, tint = MidnightArena.Muted)
+                }
+                GlassCard(Modifier.weight(1f), onClick = onDrills) {
+                    Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(52.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("Drills", fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                        color = MidnightArena.Text)
+                    Text("10 questions", color = MidnightArena.Muted, fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    GlyphNumber(GlyphKind.COIN, "+${Economy.DRILL_SET_PIES}",
+                        MidnightArena.Gold, 20.dp, 17.sp)
                 }
             }
             Spacer(Modifier.height(24.dp))
-            SectionLabel("Arena")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionLabel("Arena")
+                Spacer(Modifier.weight(1f))
+                if (difficulty == BoutDifficulty.EASY) {
+                    IconNumber(GlyphKind.LEAF, "Easy", MidnightArena.Lime,
+                        glyphSize = 18.dp, fontSize = 15.sp)
+                }
+            }
             Spacer(Modifier.height(12.dp))
         }
-        items(ARENA_GAMES) { game ->
-            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                onClick = if (game.playable) ({ onGame(game.id) }) else null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(game.tint.copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center) {
-                        Icon(game.icon, null, tint = game.tint)
-                    }
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(game.name, fontWeight = FontWeight.Bold, color = MidnightArena.Text, fontSize = 17.sp)
-                        Text(game.mechanic, color = MidnightArena.Muted, fontSize = 13.sp)
-                    }
-                    if (game.playable) {
-                        Icon(Icons.Filled.PlayCircle, "Play ${game.name}", tint = MidnightArena.Lime, modifier = Modifier.size(30.dp))
-                    } else {
-                        Text(game.batch, color = MidnightArena.Faint, fontSize = 12.sp)
+        items(ARENA_GAMES.chunked(2)) { pair ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                pair.forEach { game ->
+                    GlassCard(
+                        Modifier.weight(1f),
+                        contentPadding = PaddingValues(16.dp),
+                        onClick = { onGame(game.id) },
+                    ) {
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            GameMotif(gameId = game.id, modifier = Modifier.size(84.dp))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(game.name, fontWeight = FontWeight.Bold,
+                            color = MidnightArena.Text, fontSize = 18.sp,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center)
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            DifficultyDots(level = game.dots, modifier = Modifier.height(14.dp))
+                            Spacer(Modifier.width(10.dp))
+                            GlyphNumber(GlyphKind.CLOCK, game.time,
+                                MidnightArena.Muted, 16.dp, 14.sp)
+                        }
+                        if (difficulty == BoutDifficulty.EASY) {
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Glyph(kind = GlyphKind.LEAF, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Glyph(kind = GlyphKind.SHIELD, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }
 }
 
-private data class ArenaGame(val id: String, val name: String, val mechanic: String, val icon: ImageVector,
-    val tint: Color, val playable: Boolean, val batch: String)
+private data class ArenaGame(
+    val id: String,
+    val name: String,
+    /** Display difficulty 1–5 for DifficultyDots. */
+    val dots: Int,
+    /** Short duration label from game meta. */
+    val time: String,
+)
 
 private val ARENA_GAMES = listOf(
-    ArenaGame("sprint", "Sprint", "60s arithmetic race vs bot", Icons.Filled.Bolt, MidnightArena.Lime, true, ""),
-    ArenaGame("ability", "Ability", "Presets: HCF, roots, primes…", Icons.Filled.Calculate, MidnightArena.Lime, true, ""),
-    ArenaGame("timebank", "Time Bank", "Earn time, outlast the bot", Icons.Filled.HourglassTop, MidnightArena.Violet, true, ""),
-    ArenaGame("fastest", "Fastest Finger", "First correct answer scores", Icons.Filled.TouchApp, MidnightArena.Lime, true, ""),
-    ArenaGame("flash_anzan", "Flash Anzan", "Numbers flash, type the total", Icons.Filled.Visibility, MidnightArena.Cyan, true, ""),
-    ArenaGame("crossmath", "CrossMath", "Fill the BODMAS grid", Icons.Filled.GridView, Color(0xFFF59E0B), true, ""),
-    ArenaGame("kenken", "KenKen", "Cage puzzle race", Icons.Filled.Apps, Color(0xFFF59E0B), true, ""),
-    ArenaGame("math_maze", "Math Maze", "Path to the target", Icons.Filled.Route, Color(0xFFF59E0B), true, ""),
-    ArenaGame("sudoku", "Sudoku", "6×6 and 9×9 vs bot pace", Icons.Filled.BorderAll, Color(0xFFF59E0B), true, ""),
-    ArenaGame("mindsnap", "MindSnap", "Tiles flash, tap from memory", Icons.Filled.Psychology, MidnightArena.Cyan, true, ""),
-    ArenaGame("pinball_recall", "Pinball Recall", "Track the ball, recall exit", Icons.Filled.SportsBaseball, MidnightArena.Cyan, true, ""),
-    ArenaGame("hex", "Hex", "Connect your sides vs AI", Icons.Filled.Hexagon, MidnightArena.Rose, true, ""),
+    ArenaGame("sprint", "Sprint", 2, "60s"),
+    ArenaGame("ability", "Ability", 3, "90s"),
+    ArenaGame("timebank", "Time Bank", 2, "30s"),
+    ArenaGame("fastest", "Fastest Finger", 2, "60s"),
+    ArenaGame("flash_anzan", "Flash Anzan", 2, "3×"),
+    ArenaGame("crossmath", "CrossMath", 3, "Grid"),
+    ArenaGame("kenken", "KenKen", 4, "Cage"),
+    ArenaGame("math_maze", "Math Maze", 3, "Path"),
+    ArenaGame("sudoku", "Sudoku", 4, "Grid"),
+    ArenaGame("mindsnap", "MindSnap", 2, "5×"),
+    ArenaGame("pinball_recall", "Pinball Recall", 3, "5×"),
+    ArenaGame("hex", "Hex", 4, "Duel"),
 )
 
 @Composable
@@ -951,117 +1531,145 @@ internal fun ProgressScreen(
     totalCorrect: Int = sessions.sumOf { it.correctCount },
     totalAttempted: Int = sessions.sumOf { it.totalCount },
     ratings: List<RatingState> = emptyList(),
+    streak: Int = 0,
+    badges: List<Badge> = emptyList(),
 ) {
+    val reducedMotion = LocalReducedMotion.current
     val accuracy = if (totalAttempted == 0) null else (100.0 * totalCorrect / totalAttempted)
     val categoryMap = remember(ratings) { ratings.associateBy { it.scope } }
     val hasCategories = RatingScopes.CATEGORIES.any { it in categoryMap }
+    val currentRivalTier = Rating.recommendedBotTier(rating)
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Spacer(Modifier.height(24.dp))
-            SectionLabel("Progress")
-            Spacer(Modifier.height(10.dp))
-            Text("Your climb", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                fontSize = 44.sp, color = MidnightArena.Text)
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(20.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Climb", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    fontSize = 44.sp, color = MidnightArena.Text)
+                Spacer(Modifier.weight(1f))
+                if (streak > 0) IconNumber(GlyphKind.FLAME, streak.toString(),
+                    MidnightArena.Lime)
+            }
+            Spacer(Modifier.height(14.dp))
             GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp) {
-                SectionLabel("Rating", color = MidnightArena.Violet)
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("%,d".format(rating), fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        fontSize = 64.sp, color = MidnightArena.Text)
-                    Spacer(Modifier.width(12.dp))
-                    Text(Rating.bandFor(rating).name, color = MidnightArena.Lime, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(bottom = 14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        CountUpNumber(
+                            value = rating,
+                            modifier = Modifier,
+                            fontSize = 64.sp,
+                            color = MidnightArena.Text,
+                            animate = !reducedMotion,
+                        )
+                        Text(Rating.bandFor(rating).name, color = MidnightArena.Lime,
+                            fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    }
+                    CategoryRing(
+                        fraction = Economy.progressToNextLevel(xp),
+                        color = MidnightArena.Violet,
+                        modifier = Modifier.size(88.dp),
+                        centerText = "Lv ${Economy.levelForXp(xp)}",
+                    )
                 }
                 val next = Rating.nextBand(rating)
+                Spacer(Modifier.height(14.dp))
                 if (next != null) {
                     LinearProgressIndicator(
                         progress = { Rating.progressInBand(rating) },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                        modifier = Modifier.fillMaxWidth().height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
                         color = MidnightArena.Lime, trackColor = MidnightArena.Elevated,
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text("${next.minRating - rating} points to ${next.name}", color = MidnightArena.Muted, fontSize = 13.sp)
+                    GlyphNumber(GlyphKind.TARGET, "${next.minRating - rating} to ${next.name}",
+                        MidnightArena.Muted, 18.dp, 16.sp)
                 } else {
-                    Text("Top band. Goated.", color = MidnightArena.Lime, fontWeight = FontWeight.Bold)
+                    GlyphNumber(GlyphKind.TROPHY, "Goated", MidnightArena.Lime, 22.dp, 19.sp)
                 }
+                Spacer(Modifier.height(16.dp))
+                // Rating ladder as rivals: where you stand, who is next.
+                RivalLadderRow(
+                    selectedTier = currentRivalTier,
+                    avatarSize = 44.dp,
+                    lockedAboveTier = (currentRivalTier + 1).coerceAtMost(8),
+                )
             }
             Spacer(Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatCard("Bouts", totalSessions.toString(), Modifier.weight(1f))
-                StatCard("Wins", totalWins.toString(), Modifier.weight(1f))
-                StatCard("Accuracy", accuracy?.let { "%.0f%%".format(it) } ?: "—", Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StatCard(GlyphKind.BOLT, totalSessions.toString(), "Bouts", Modifier.weight(1f))
+                StatCard(GlyphKind.TROPHY, totalWins.toString(), "Wins", Modifier.weight(1f))
+                StatCard(GlyphKind.TARGET,
+                    accuracy?.let { "%.0f%%".format(it) } ?: "—",
+                    "Accuracy", Modifier.weight(1f))
             }
             Spacer(Modifier.height(14.dp))
             if (hasCategories) {
                 GlassCard(Modifier.fillMaxWidth()) {
-                    SectionLabel("Category ratings", color = MidnightArena.Lime)
-                    Spacer(Modifier.height(12.dp))
-                    RatingScopes.CATEGORIES.chunked(2).forEachIndexed { rowIdx, pair ->
-                        if (rowIdx > 0) Spacer(Modifier.height(10.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            pair.forEach { scopeKey ->
-                                val st = categoryMap[scopeKey]
-                                val v = st?.value ?: PiRepository.STARTING_RATING
-                                val played = st?.gamesPlayed ?: 0
-                                val accent = when (scopeKey) {
-                                    RatingScopes.MATH -> MidnightArena.Lime
-                                    RatingScopes.PUZZLE -> Color(0xFFF59E0B)
-                                    RatingScopes.MEMORY -> MidnightArena.Cyan
-                                    else -> MidnightArena.Rose
-                                }
-                                Column(
-                                    Modifier.weight(1f)
-                                        .clip(RoundedCornerShape(18.dp))
-                                        .background(MidnightArena.Elevated.copy(alpha = 0.7f))
-                                        .border(1.dp, MidnightArena.Border, RoundedCornerShape(18.dp))
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                ) {
-                                    Text(
-                                        RatingScopes.label(scopeKey).uppercase(),
-                                        color = accent,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 1.2.sp,
-                                    )
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        "%,d".format(v),
-                                        fontFamily = BarlowCondensed,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 30.sp,
-                                        color = MidnightArena.Text,
-                                    )
-                                    Text(
-                                        if (played == 0) "Unplayed" else "${Rating.bandFor(v).name} · $played",
-                                        color = MidnightArena.Muted,
-                                        fontSize = 12.sp,
-                                    )
-                                }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        RatingScopes.CATEGORIES.forEach { scopeKey ->
+                            val st = categoryMap[scopeKey]
+                            val v = st?.value ?: PiRepository.STARTING_RATING
+                            val played = st?.gamesPlayed ?: 0
+                            val accent = when (scopeKey) {
+                                RatingScopes.MATH -> MidnightArena.Lime
+                                RatingScopes.PUZZLE -> Color(0xFFF59E0B)
+                                RatingScopes.MEMORY -> MidnightArena.Cyan
+                                else -> MidnightArena.Rose
+                            }
+                            val glyph = when (scopeKey) {
+                                RatingScopes.MATH -> GlyphKind.BOLT
+                                RatingScopes.PUZZLE -> GlyphKind.PATH
+                                RatingScopes.MEMORY -> GlyphKind.STAR
+                                else -> GlyphKind.TARGET
+                            }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Glyph(kind = glyph, modifier = Modifier.size(24.dp))
+                                Spacer(Modifier.height(6.dp))
+                                CategoryRing(
+                                    // Unplayed: empty ring, honest dash.
+                                    fraction = if (played == 0) 0f
+                                        else Rating.progressInBand(v),
+                                    color = accent,
+                                    modifier = Modifier.size(72.dp),
+                                    centerText = if (played == 0) "—" else "%,d".format(v),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(RatingScopes.label(scopeKey), color = accent,
+                                    fontSize = 13.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
             }
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Star, null, tint = MidnightArena.Lime)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Level ${Economy.levelForXp(xp)}", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("$xp XP total", color = MidnightArena.Muted, fontSize = 13.sp)
+            if (badges.isNotEmpty()) {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        badges.take(6).forEach { b ->
+                            Medallion(
+                                kind = badgeGlyph(b.badgeId),
+                                earned = true,
+                                modifier = Modifier.size(52.dp),
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text("${badges.size}", fontFamily = BarlowCondensed,
+                            fontWeight = FontWeight.Bold, fontSize = 30.sp,
+                            color = MidnightArena.Text)
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-                LinearProgressIndicator(progress = { Economy.progressToNextLevel(xp) },
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
-                    color = MidnightArena.Violet, trackColor = MidnightArena.Elevated)
+                Spacer(Modifier.height(14.dp))
             }
-            Spacer(Modifier.height(14.dp))
             GlassCard(Modifier.fillMaxWidth()) {
-                SectionLabel("Insights", color = MidnightArena.Cyan)
-                Spacer(Modifier.height(8.dp))
                 val puzzlePresetKeys = PUZZLE_GAMES.map { it.uppercase() }.toSet()
                 val parMs = SprintScoring.parMsFor(rating)
                 val samples = recentAnswers
@@ -1069,46 +1677,81 @@ internal fun ProgressScreen(
                     .map { PresetSample(it.preset, it.correct, it.ms, parMs) }
                 val weakest = Analysis.presetStats(samples)
                     .firstOrNull { it.count >= Analysis.MIN_PRESET_SAMPLE && it.accuracy < DrillInsights.STRONG_ACCURACY }
-                if (samples.size < Analysis.MIN_SAMPLE_FOR_INSIGHT) {
-                    Text("Play a few more bouts — insights unlock at ${Analysis.MIN_SAMPLE_FOR_INSIGHT} answers (${samples.size}/${Analysis.MIN_SAMPLE_FOR_INSIGHT}). No guesses before that.",
-                        color = MidnightArena.Muted, lineHeight = 21.sp)
-                } else if (weakest != null) {
-                    Text("Weakest area: ${weakest.preset}", fontWeight = FontWeight.Bold,
-                        fontSize = 19.sp, color = MidnightArena.Text)
-                    Text("${"%.0f".format(weakest.accuracy * 100)}% accuracy over ${weakest.count} answers. " +
-                        "Akhada Drills and Ability presets target exactly this.",
-                        color = MidnightArena.Muted, lineHeight = 21.sp)
-                } else {
-                    Text("Strong across every sampled preset (≥92%) — keep climbing!",
-                        color = MidnightArena.Muted, lineHeight = 21.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Glyph(kind = GlyphKind.TARGET, modifier = Modifier.size(36.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        when {
+                            samples.size < Analysis.MIN_SAMPLE_FOR_INSIGHT -> {
+                                Text("Weak spot: ?", fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp, color = MidnightArena.Text)
+                                Text("${samples.size}/${Analysis.MIN_SAMPLE_FOR_INSIGHT} answers",
+                                    color = MidnightArena.Muted, fontSize = 13.sp)
+                            }
+                            weakest != null -> {
+                                Text("Weak: ${weakest.preset}", fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp, color = MidnightArena.Text)
+                                Text("${"%.0f".format(weakest.accuracy * 100)}% · ${weakest.count} answers",
+                                    color = MidnightArena.Muted, fontSize = 13.sp)
+                            }
+                            else -> {
+                                Text("Strong everywhere", fontWeight = FontWeight.Bold,
+                                    fontSize = 18.sp, color = MidnightArena.Text)
+                                Text("≥92% every preset", color = MidnightArena.Muted,
+                                    fontSize = 13.sp)
+                            }
+                        }
+                    }
                 }
             }
-            Spacer(Modifier.height(20.dp))
-            SectionLabel("Recent bouts")
+            Spacer(Modifier.height(22.dp))
+            SectionLabel("Recent")
             Spacer(Modifier.height(10.dp))
             if (sessions.isEmpty()) {
                 GlassCard(Modifier.fillMaxWidth()) {
-                    EmptyState(Icons.Filled.SportsMartialArts, "No bouts yet",
-                        "Your first Sprint result will land here — real numbers only, nothing seeded.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RivalAvatar(tier = 1, modifier = Modifier.size(64.dp),
+                            mood = RivalMood.NEUTRAL)
+                        Spacer(Modifier.width(14.dp))
+                        Text("No games yet. Beat Chotu first.",
+                            color = MidnightArena.Muted, fontSize = 16.sp)
+                    }
                 }
             }
         }
         items(sessions.take(10)) { s ->
-            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+            val won = s.result == SessionResults.WIN
+            GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                contentPadding = PaddingValues(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    BotMedallion(tier = s.botTier ?: 1, size = 44.dp)
+                    RivalAvatar(
+                        tier = s.botTier ?: 1,
+                        modifier = Modifier.size(52.dp),
+                        mood = if (won) RivalMood.BEATEN else RivalMood.HAPPY,
+                    )
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("${GAME_META[s.gameType]?.name ?: s.gameType} vs ${BotProfile.forTier(s.botTier ?: 1).name}",
-                            fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("${s.correctCount}/${s.totalCount} correct", color = MidnightArena.Muted, fontSize = 13.sp)
+                        Text(
+                            "${GAME_META[s.gameType]?.name ?: s.gameType} · " +
+                                BotProfile.forTier(s.botTier ?: 1).name,
+                            fontWeight = FontWeight.Bold, color = MidnightArena.Text,
+                        )
+                        Text("${s.correctCount}/${s.totalCount}",
+                            color = MidnightArena.Muted, fontSize = 13.sp)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("${s.score}–${s.botScore}", fontFamily = BarlowCondensed,
-                            fontWeight = FontWeight.Bold, fontSize = 22.sp,
-                            color = if (s.result == SessionResults.WIN) MidnightArena.Lime else MidnightArena.Text)
-                        Text(s.result.lowercase().replaceFirstChar { it.uppercase() },
-                            color = MidnightArena.Muted, fontSize = 12.sp)
+                            fontWeight = FontWeight.Bold, fontSize = 24.sp,
+                            color = if (won) MidnightArena.Lime else MidnightArena.Text)
+                        Text(
+                            when (s.result) {
+                                SessionResults.WIN -> "JEET"
+                                SessionResults.DRAW -> "DRAW"
+                                else -> "LOSS"
+                            },
+                            color = if (won) MidnightArena.Lime else MidnightArena.Muted,
+                            fontWeight = FontWeight.Bold, fontSize = 12.sp,
+                        )
                     }
                 }
             }
@@ -1116,10 +1759,25 @@ internal fun ProgressScreen(
     }
 }
 
+private fun badgeGlyph(badgeId: String): GlyphKind = when {
+    badgeId.startsWith("band:") -> GlyphKind.TROPHY
+    badgeId.startsWith("streak") -> GlyphKind.FLAME
+    badgeId == "giant-slayer" -> GlyphKind.BOLT
+    else -> GlyphKind.STAR
+}
+
 @Composable
-private fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    GlassCard(modifier) {
-        Text(value, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 34.sp, color = MidnightArena.Text)
+private fun StatCard(
+    glyph: GlyphKind,
+    value: String,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    GlassCard(modifier, contentPadding = PaddingValues(16.dp)) {
+        Glyph(kind = glyph, modifier = Modifier.size(28.dp))
+        Spacer(Modifier.height(8.dp))
+        Text(value, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+            fontSize = 34.sp, color = MidnightArena.Text)
         Text(label, color = MidnightArena.Muted, fontSize = 13.sp)
     }
 }
@@ -1137,41 +1795,57 @@ internal fun ProfileScreen(
     totalSessions: Int = sessions.size,
     canRepairStreak: Boolean = false,
     onRepairStreak: () -> Unit = {},
+    repairedStreakPreview: Int = 0,
 ) {
     LazyColumn(state = listState ?: rememberLazyListState(),
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(22.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 PlayerMedallion(initials = name.take(2).uppercase().ifBlank { "π" }, size = 72.dp)
                 Spacer(Modifier.width(16.dp))
                 Column {
                     Text(name, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
                         fontSize = 36.sp, color = MidnightArena.Text)
-                    Text("${Rating.bandFor(rating).name} · %,d".format(rating), color = MidnightArena.Muted)
+                    Text("${Rating.bandFor(rating).name} · %,d".format(rating),
+                        color = MidnightArena.Muted)
                 }
             }
-            Spacer(Modifier.height(18.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { StatChip("$streak day streak", icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime) }
-                item { PiesChip(pies) }
-                item { StatChip("$shields shields", icon = Icons.Filled.Shield, tint = MidnightArena.Cyan) }
-                item { StatChip("Level ${Economy.levelForXp(xp)}", icon = Icons.Filled.Star, tint = MidnightArena.Violet) }
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconNumber(GlyphKind.FLAME, streak.toString(), MidnightArena.Lime)
+                IconNumber(GlyphKind.COIN, "%,d".format(pies), MidnightArena.Gold)
+                IconNumber(GlyphKind.SHIELD, shields.toString(), MidnightArena.Cyan)
+                IconNumber(GlyphKind.STAR, "Lv ${Economy.levelForXp(xp)}", MidnightArena.Text)
             }
-            Spacer(Modifier.height(20.dp))
-            SectionLabel("Rank collection")
+            Spacer(Modifier.height(22.dp))
+            SectionLabel("Medals")
             Spacer(Modifier.height(10.dp))
             GlassCard(Modifier.fillMaxWidth()) {
                 if (badges.isEmpty()) {
-                    Text("No band badges yet — cross into a new rating band to earn your first medallion.",
-                        color = MidnightArena.Muted, lineHeight = 21.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Medallion(kind = GlyphKind.TROPHY, earned = false,
+                            modifier = Modifier.size(52.dp))
+                        Spacer(Modifier.width(14.dp))
+                        Text("Win. Climb. Earn medals.", color = MidnightArena.Muted,
+                            fontSize = 16.sp)
+                    }
                 } else {
-                    badges.forEach { b ->
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 5.dp)) {
-                            Icon(Icons.Filled.MilitaryTech, null, tint = MidnightArena.Lime)
-                            Spacer(Modifier.width(10.dp))
-                            Text(b.badgeId.removePrefix("band:"), color = MidnightArena.Text, fontWeight = FontWeight.Bold)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        items(badges) { b ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Medallion(kind = badgeGlyph(b.badgeId), earned = true,
+                                    modifier = Modifier.size(60.dp))
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    b.badgeId.removePrefix("band:")
+                                        .replace('-', ' ')
+                                        .replaceFirstChar { it.uppercase() },
+                                    color = MidnightArena.Muted, fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                     }
                 }
@@ -1179,51 +1853,61 @@ internal fun ProfileScreen(
             Spacer(Modifier.height(14.dp))
             GlassCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Shield, null, tint = MidnightArena.Cyan)
+                    Glyph(kind = GlyphKind.SHIELD, modifier = Modifier.size(40.dp))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("Streak shields: $shields/2", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("Earn one every 7 streak days, or buy for 150 Pies. Auto-applies on a missed day.",
-                            color = MidnightArena.Muted, fontSize = 13.sp, lineHeight = 18.sp)
+                        Text("Shields $shields/2", fontWeight = FontWeight.Bold,
+                            color = MidnightArena.Text, fontSize = 18.sp)
+                        Text("Miss a day? Shield saves flame.",
+                            color = MidnightArena.Muted, fontSize = 13.sp)
                     }
                     if (shields < 2) {
-                        TextButton(onClick = onBuyShield, enabled = pies >= 150) {
-                            Text("Buy · 150", color = if (pies >= 150) MidnightArena.Gold else MidnightArena.Faint,
-                                fontWeight = FontWeight.Bold)
+                        TextButton(
+                            onClick = onBuyShield,
+                            enabled = pies >= Economy.STREAK_SHIELD_COST_PIES,
+                        ) {
+                            GlyphNumber(
+                                GlyphKind.COIN,
+                                Economy.STREAK_SHIELD_COST_PIES.toString(),
+                                if (pies >= Economy.STREAK_SHIELD_COST_PIES)
+                                    MidnightArena.Gold else MidnightArena.Faint,
+                                20.dp, 18.sp,
+                            )
                         }
                     }
                 }
             }
             if (canRepairStreak) {
                 Spacer(Modifier.height(14.dp))
-                val repairCost = Economy.STREAK_REPAIR_COST_PIES
+                val repairCost = Economy.streakRepairCost(maxOf(streak, repairedStreakPreview))
                 val canAfford = pies >= repairCost
                 GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Gold.copy(alpha = 0.6f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.LocalFireDepartment, null, tint = MidnightArena.Gold)
+                        Glyph(kind = GlyphKind.FLAME, modifier = Modifier.size(40.dp))
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Repair yesterday's streak", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                            Text("Missed yesterday with no shield? Restore it once for $repairCost Pies.",
-                                color = MidnightArena.Muted, fontSize = 13.sp, lineHeight = 18.sp)
+                            Text("Yesterday missed", fontWeight = FontWeight.Bold,
+                                color = MidnightArena.Text, fontSize = 18.sp)
+                            Text("Restore $repairedStreakPreview-day flame.",
+                                color = MidnightArena.Muted, fontSize = 13.sp)
                         }
                         TextButton(onClick = onRepairStreak, enabled = canAfford) {
-                            Text(
-                                "Repair · $repairCost",
-                                color = if (canAfford) MidnightArena.Gold else MidnightArena.Faint,
-                                fontWeight = FontWeight.Bold,
+                            GlyphNumber(
+                                GlyphKind.COIN, repairCost.toString(),
+                                if (canAfford) MidnightArena.Gold else MidnightArena.Faint,
+                                20.dp, 18.sp,
                             )
                         }
                     }
                 }
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(22.dp))
             SectionLabel("Settings")
             Spacer(Modifier.height(10.dp))
             GlassCard(Modifier.fillMaxWidth()) {
-                SettingRow("Sound effects", "Synthesized arena sounds", settings.soundOn, onToggleSound)
-                SettingRow("Haptics", "Keypad and result vibration", settings.hapticsOn, onToggleHaptics)
-                SettingRow("Reduced motion", "Calm animations everywhere", settings.reducedMotion, onToggleMotion)
+                SettingRow("Sound", "Arena sounds", settings.soundOn, onToggleSound)
+                SettingRow("Haptics", "Vibration", settings.hapticsOn, onToggleHaptics)
+                SettingRow("Reduced motion", "Calm animations", settings.reducedMotion, onToggleMotion)
             }
             Spacer(Modifier.height(14.dp))
             GlassCard(Modifier.fillMaxWidth()) {
@@ -1257,11 +1941,11 @@ internal fun ProfileScreen(
             Spacer(Modifier.height(14.dp))
             GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Lime.copy(alpha = 0.4f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.WifiOff, null, tint = MidnightArena.Lime)
+                    Glyph(kind = GlyphKind.SHIELD, modifier = Modifier.size(36.dp))
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("Fully offline", fontWeight = FontWeight.Bold, color = MidnightArena.Text)
-                        Text("No account, no internet permission, no ads. $totalSessions bouts stored only on this phone.",
+                        Text("No account. No ads. $totalSessions games, phone only.",
                             color = MidnightArena.Muted, fontSize = 13.sp, lineHeight = 18.sp)
                     }
                 }
@@ -1291,6 +1975,23 @@ private fun SettingRow(title: String, body: String, checked: Boolean, onChange: 
 internal fun SprintDetailScreen(rating: Int, sessions: List<GameSession>, onBack: () -> Unit, onStart: (Int) -> Unit) =
     GameDetailScreen("sprint", rating, sessions, onBack, onStart)
 
+/** Two-word rules per game (visual detail screen; full rules live in-game). */
+private fun shortRulesFor(game: String): List<Pair<GlyphKind, String>> = when (game) {
+    "sprint" -> listOf(GlyphKind.BOLT to "Most points wins", GlyphKind.FLAME to "Streak = combo")
+    "ability" -> listOf(GlyphKind.BOLT to "Hard = more points", GlyphKind.FLAME to "Streak = combo")
+    "timebank" -> listOf(GlyphKind.CLOCK to "Right: +3s", GlyphKind.CLOCK to "Wrong: −3s")
+    "fastest" -> listOf(GlyphKind.BOLT to "First right scores", GlyphKind.SHIELD to "Wrong locks you")
+    "flash_anzan" -> listOf(GlyphKind.BOLT to "Numbers flash", GlyphKind.TARGET to "Type total")
+    "crossmath" -> listOf(GlyphKind.PATH to "Rows balance", GlyphKind.PATH to "Columns balance")
+    "kenken" -> listOf(GlyphKind.TARGET to "Cages hit target", GlyphKind.BOLT to "Beat rival pace")
+    "math_maze" -> listOf(GlyphKind.PATH to "Walk tiles", GlyphKind.TARGET to "Land on gold")
+    "sudoku" -> listOf(GlyphKind.TARGET to "One solution", GlyphKind.BOLT to "Beat rival pace")
+    "mindsnap" -> listOf(GlyphKind.STAR to "Tiles flash", GlyphKind.TARGET to "Tap memory")
+    "pinball_recall" -> listOf(GlyphKind.STAR to "Watch ball", GlyphKind.TARGET to "Call exit")
+    "hex" -> listOf(GlyphKind.PATH to "Connect top–bottom", GlyphKind.SHIELD to "Block rival")
+    else -> listOf(GlyphKind.BOLT to "Beat rival")
+}
+
 @Composable
 internal fun GameDetailScreen(
     game: String, rating: Int, sessions: List<GameSession>, onBack: () -> Unit, onStart: (Int) -> Unit,
@@ -1298,9 +1999,19 @@ internal fun GameDetailScreen(
     gameWins: Int? = null,
     gameBestScore: Int? = null,
     gameBestCorrect: Int? = null,
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    onDifficultyChange: (BoutDifficulty) -> Unit = {},
+    gamesPlayed: Int = sessions.size,
+    totalWins: Int = sessions.count { it.result == SessionResults.WIN },
 ) {
     BackHandler(onBack = onBack)
-    var tier by remember { mutableIntStateOf(Rating.recommendedBotTier(rating)) }
+    // Difficulty offsets the recommended default only. A manual rival pick
+    // is respected exactly (the ladder always shows the effective rival);
+    // difficulty still adjusts content, rating and Pies for that bout.
+    var manualTier by remember(game) { mutableStateOf<Int?>(null) }
+    val tier = manualTier ?: defaultBoutTier(rating, gamesPlayed, totalWins, difficulty)
+    val warmUp = manualTier == null &&
+        isWarmUpOpponent(rating, gamesPlayed, totalWins, difficulty)
     val bot = BotProfile.forTier(tier)
     val fallbackSessions = sessions.filter { it.gameType == game }
     val count = gameCount ?: fallbackSessions.size
@@ -1311,117 +2022,145 @@ internal fun GameDetailScreen(
     } else {
         gameBestCorrect ?: fallbackSessions.maxOfOrNull { it.correctCount }
     }
-    val bestSub = if (meta.usesScoreAsBest) "Best score" else "Solved"
     val winRate = if (count == 0) null else (100.0 * wins / count)
-    val categoryTint = when (meta.category) {
-        "PUZZLE" -> Color(0xFFF59E0B)
-        "MEMORY", "PRACTICE" -> MidnightArena.Cyan
-        "STRATEGY" -> MidnightArena.Rose
-        else -> MidnightArena.Lime
-    }
+    val dots = ARENA_GAMES.firstOrNull { it.id == game }?.dots ?: 3
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
-                Text(meta.name, fontWeight = FontWeight.Bold, fontSize = 24.sp, color = MidnightArena.Text)
-                Spacer(Modifier.weight(1f))
-                StatChip(meta.category, icon = Icons.Filled.Bolt, tint = categoryTint)
-            }
-            Text(meta.hero, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 92.sp,
-                color = MidnightArena.Text, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            meta.rules.mapIndexed { i, rule ->
-                listOf(Icons.Filled.CheckCircle, Icons.Filled.LocalFireDepartment, Icons.Filled.Close)[i] to rule
-            }.forEach { (icon, text) ->
-                GlassCard(Modifier.fillMaxWidth().padding(vertical = 5.dp), contentPadding = PaddingValues(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(icon, null, tint = MidnightArena.Lime)
-                        Spacer(Modifier.width(12.dp))
-                        Text(text, color = MidnightArena.Text, fontSize = 16.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    DetailStat("RATING", "%,d".format(rating), Rating.bandFor(rating).name)
-                    DetailStat("BEST", bestValue?.let { "%,d".format(it) } ?: "—", bestSub)
-                    DetailStat("WIN RATE", winRate?.let { "%.0f%%".format(it) } ?: "—", "vs bots")
-                }
-            }
-            Spacer(Modifier.height(22.dp))
-            Row { SectionLabel(if (meta.rated) "Dangal Bot" else "Difficulty / Bot Pace"); Spacer(Modifier.weight(1f))
-                Text("8 tiers", color = MidnightArena.Muted, fontSize = 13.sp) }
             Spacer(Modifier.height(12.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(BotProfile.TIERS) { b ->
-                    val selected = b.tier == tier
-                    Column(horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.clip(RoundedCornerShape(24.dp))
-                            .background(if (selected) MidnightArena.Lime.copy(alpha = 0.10f) else MidnightArena.Card)
-                            .border(1.dp, if (selected) MidnightArena.Lime else MidnightArena.Border, RoundedCornerShape(24.dp))
-                            .clickable(role = Role.RadioButton) { tier = b.tier }
-                            .semantics { semanticsSelected = b.tier == tier; contentDescription = "${b.name}, tier ${b.tier} Dangal Bot" }
-                            .padding(horizontal = 14.dp, vertical = 14.dp)) {
-                        BotMedallion(tier = b.tier, size = 52.dp, selected = selected)
-                        Spacer(Modifier.height(6.dp))
-                        Text(b.name, color = if (selected) MidnightArena.Lime else MidnightArena.Muted,
-                            fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text)
+                }
+                Text(meta.name, fontWeight = FontWeight.Bold, fontSize = 24.sp,
+                    color = MidnightArena.Text)
+                Spacer(Modifier.weight(1f))
+                DifficultyDots(level = dots, modifier = Modifier.height(16.dp))
+                Spacer(Modifier.width(12.dp))
+                GlyphNumber(GlyphKind.CLOCK, meta.durationLabel,
+                    MidnightArena.Muted, 18.dp, 16.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                ArenaBackdrop(
+                    modifier = Modifier.fillMaxWidth().height(250.dp)
+                        .clip(RoundedCornerShape(32.dp)),
+                    accent = MidnightArena.Violet,
+                )
+                RivalAvatar(tier = bot.tier, modifier = Modifier.size(220.dp),
+                    mood = RivalMood.FIERCE)
+                GameMotif(
+                    gameId = game,
+                    modifier = Modifier.size(76.dp).align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 10.dp),
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Beat ${bot.name}",
+                fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = 48.sp, lineHeight = 48.sp, color = MidnightArena.Text,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+            )
+            Text(
+                "Computer rival" + when {
+                    warmUp -> " · Warm-up"
+                    manualTier != null -> " · Your pick"
+                    else -> ""
+                },
+                color = MidnightArena.Muted, fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StrengthFlames(tier = bot.tier, modifier = Modifier.height(26.dp))
+                Spacer(Modifier.width(16.dp))
+                GlyphNumber(GlyphKind.TROPHY, "%,d".format(bot.rating),
+                    MidnightArena.Muted, 20.dp, 18.sp)
+                if (bestValue != null) {
+                    Spacer(Modifier.width(16.dp))
+                    GlyphNumber(GlyphKind.TARGET, "Best %,d".format(bestValue),
+                        MidnightArena.Lime, 20.dp, 18.sp)
+                }
+                if (winRate != null) {
+                    Spacer(Modifier.width(16.dp))
+                    GlyphNumber(GlyphKind.STAR, "%.0f%%".format(winRate),
+                        MidnightArena.Muted, 20.dp, 18.sp)
                 }
             }
             Spacer(Modifier.height(16.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    BotMedallion(tier = bot.tier, size = 68.dp, selected = true)
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("${bot.name} — Tier ${bot.tier}", fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp, color = MidnightArena.Text)
-                        Text("Rating anchor ${bot.rating}", color = MidnightArena.Muted, fontSize = 13.sp)
-                    }
-                    if (abs(bot.rating - rating) <= 250) {
-                        StatChip("Close to your level", tint = MidnightArena.Lime)
-                    }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                shortRulesFor(game).forEachIndexed { i, (glyph, text) ->
+                    if (i > 0) Spacer(Modifier.width(10.dp))
+                    IconNumber(glyph, text, MidnightArena.Text,
+                        glyphSize = 18.dp, fontSize = 15.sp)
                 }
-                Spacer(Modifier.height(16.dp))
-                StrengthBar("Speed", (7000 - bot.medianSolveMs).toFloat() / 5500f)
-                StrengthBar("Accuracy", bot.accuracy.toFloat())
-                StrengthBar("Memory", bot.memoryRecall.toFloat())
-                Spacer(Modifier.height(8.dp))
-                val footerText = if (!meta.rated) {
-                    "Unrated practice · Level ${memoryLevelForTier(bot.tier)} flash speed · XP only"
+            }
+            Spacer(Modifier.height(20.dp))
+            // Rewards as icon + number. Unrated practice pays XP only.
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (meta.rated) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.COIN,
+                            "+${difficulty.adjustPies(Economy.winPies(bot.tier))}",
+                            MidnightArena.Gold, 26.dp, 26.sp)
+                        Text("Win", color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.COIN,
+                            "+${difficulty.adjustPies(Economy.LOSS_PIES)}",
+                            MidnightArena.Muted, 26.dp, 26.sp)
+                        Text("Loss", color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(
+                            if (difficulty == BoutDifficulty.EASY) GlyphKind.SHIELD
+                            else GlyphKind.TROPHY,
+                            if (difficulty == BoutDifficulty.EASY) "No loss"
+                            else "%,d".format(rating),
+                            MidnightArena.Text, 26.dp, 26.sp,
+                        )
+                        Text("Rating", color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
                 } else {
-                    "Win pays ${Economy.winPies(bot.tier)} Pies · median solve ${"%.1f".format(bot.medianSolveMs / 1000.0)}s · accuracy ${(bot.accuracy * 100).toInt()}%"
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.STAR, "XP", MidnightArena.Violet, 26.dp, 26.sp)
+                        Text("Practice · Lv ${memoryLevelForTier(bot.tier)}",
+                            color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
                 }
-                Text(footerText, color = MidnightArena.Faint, fontSize = 12.sp)
             }
             Spacer(Modifier.height(22.dp))
-            PrimaryCta(if (meta.rated) "Start duel" else "Start practice", onClick = { onStart(tier) }, modifier = Modifier.fillMaxWidth())
+            DifficultySelector(difficulty, onDifficultyChange)
+            Spacer(Modifier.height(22.dp))
+            SectionLabel("Rival")
+            Spacer(Modifier.height(10.dp))
+            RivalLadderRow(
+                selectedTier = tier,
+                avatarSize = 56.dp,
+                lockedAboveTier = (tier + 2).coerceAtMost(8),
+                onPick = { manualTier = it },
+            )
+            Spacer(Modifier.height(24.dp))
+            PrimaryCta(
+                if (meta.rated) "FIGHT" else "START",
+                onClick = { onStart(tier) },
+                modifier = Modifier.fillMaxWidth(),
+                icon = Icons.AutoMirrored.Filled.ArrowForward,
+            )
         }
-    }
-}
-
-@Composable
-private fun DetailStat(label: String, value: String, sub: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, color = MidnightArena.Muted, fontSize = 11.sp, letterSpacing = 1.5.sp)
-        Text(value, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 34.sp, color = MidnightArena.Text)
-        Text(sub, color = MidnightArena.Lime, fontSize = 12.sp)
-    }
-}
-
-@Composable
-private fun StrengthBar(label: String, fraction: Float) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
-        Text(label, color = MidnightArena.Muted, modifier = Modifier.width(76.dp), fontSize = 13.sp)
-        LinearProgressIndicator(progress = { fraction.coerceIn(0f, 1f) },
-            modifier = Modifier.weight(1f).height(7.dp).clip(RoundedCornerShape(4.dp)),
-            color = MidnightArena.Lime, trackColor = MidnightArena.Elevated)
-        Spacer(Modifier.width(10.dp))
-        Text("${(fraction.coerceIn(0f, 1f) * 100).toInt()}", color = MidnightArena.Text,
-            fontWeight = FontWeight.Bold, fontSize = 13.sp)
     }
 }
 
@@ -1430,12 +2169,13 @@ internal fun GameScreen(
     tier: Int, placement: Boolean, rating: Int, placementGames: Int, gamesPlayed: Int,
     settings: PiSettings, onFinish: (BoutOutcome) -> Unit, onQuitToHome: () -> Unit, freezeClock: Boolean = false,
     difficultyRating: Int = rating,
+    difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
     val bot = BotProfile.forTier(tier)
     val seed = remember { System.nanoTime() }
     val startedAt = remember { System.currentTimeMillis() }
     val sessionId = remember { UUID.randomUUID().toString() }
-    val session = remember { SprintSession(rating = if (placement) rating else difficultyRating, seed = seed) }
+    val session = remember { SprintSession(rating = if (placement) rating else difficultyRating, seed = seed, difficulty = if (placement) BoutDifficulty.STANDARD else difficulty) }
     val botEvents = remember { BotSimulator(seed xor 0x5DEECE66DL, bot).schedule(60_000, session.parMs) }
     var elapsed by remember { mutableLongStateOf(0L) }
     var paused by remember { mutableStateOf(false) }
@@ -1468,7 +2208,15 @@ internal fun GameScreen(
         val rated = !resigned || elapsed >= 30_000
         val fraction = when (result) { SessionResults.WIN -> 1.0; SessionResults.DRAW -> 0.5; else -> 0.0 }
         val ratingAfter = if (rated) Rating.newRating(rating, bot.rating, gamesPlayed, fraction) else rating
-        val pies = if (rated && result == SessionResults.WIN) Economy.winPies(tier) else 0
+        // recordBout recomputes the authoritative award (loss/draw Pies +
+        // difficulty multiplier); this is the display estimate.
+        val pies = if (rated) difficulty.adjustPies(
+            when (result) {
+                SessionResults.WIN -> Economy.winPies(tier)
+                SessionResults.DRAW -> Economy.DRAW_PIES
+                else -> Economy.LOSS_PIES
+            },
+        ) else 0
         val xp = if (resigned && !rated) 0 else Economy.xpForBout(session.score, result == SessionResults.WIN)
         onFinish(BoutOutcome(
             sessionId = sessionId, bot = bot, score = session.score, botScore = botScore,
@@ -1477,6 +2225,7 @@ internal fun GameScreen(
             result = result, placement = placement, placementGamesAfter = placementGames,
             answers = session.answers, streakDays = 0,
             seed = seed, startedAt = startedAt, rated = rated,
+            difficulty = difficulty,
         ))
     }
 
@@ -1520,11 +2269,14 @@ internal fun GameScreen(
             Spacer(Modifier.weight(1f))
             TimerRing(secondsLeft = secondsLeft, totalSeconds = 60, size = 68.dp)
             Spacer(Modifier.weight(1f))
-            ComboChip(combo = session.combo)
+            ComboFlame(combo = session.combo, modifier = Modifier.size(52.dp))
         }
         if (placement) {
             Spacer(Modifier.height(6.dp))
-            Text("Placement game ${placementGames + 1} of 5", color = MidnightArena.Violet,
+            Text(
+                "Game ${placementGames + 1}/5" +
+                    if (placementGames == 0) " · Beat Chotu" else "",
+                color = MidnightArena.Violet,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, fontSize = 13.sp,
                 fontWeight = FontWeight.Bold)
         }
@@ -1585,7 +2337,7 @@ internal fun GameScreen(
             hapticsEnabled = settings.hapticsOn,
         )
         Spacer(Modifier.height(10.dp))
-        Text("Combo: every 5 streak +10% points", color = MidnightArena.Faint, fontSize = 12.sp,
+        Text("×5 streak = +10%", color = MidnightArena.Faint, fontSize = 12.sp,
             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
         Spacer(Modifier.height(14.dp))
     }
@@ -1595,19 +2347,19 @@ internal fun GameScreen(
             onDismissRequest = { paused = false },
             containerColor = MidnightArena.Elevated,
             title = { Text("Paused", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
-            text = { Text("Clock is frozen for you and ${bot.name}.", color = MidnightArena.Muted) },
+            text = { Text("Clock frozen.", color = MidnightArena.Muted) },
             confirmButton = { TextButton(onClick = { paused = false }) { Text("Resume", color = MidnightArena.Lime, fontWeight = FontWeight.Bold) } },
-            dismissButton = { TextButton(onClick = { showQuit = true }) { Text("Quit bout", color = MidnightArena.Rose) } },
+            dismissButton = { TextButton(onClick = { showQuit = true }) { Text("Quit", color = MidnightArena.Rose) } },
         )
     }
     if (showQuit) {
         AlertDialog(
             onDismissRequest = { showQuit = false },
             containerColor = MidnightArena.Elevated,
-            title = { Text("Quit this bout?", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
+            title = { Text("Quit?", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
             text = { Text(
-                if (elapsed >= 30_000) "Past halfway — quitting counts as a loss for rating."
-                else "Before halfway — no rating change, no rewards.",
+                if (elapsed >= 30_000) "Past halfway: counts as loss."
+                else "Early quit: no rating change.",
                 color = MidnightArena.Muted) },
             confirmButton = { TextButton(onClick = { showQuit = false; paused = false; finish(resigned = true) }) {
                 Text("Quit", color = MidnightArena.Rose, fontWeight = FontWeight.Bold) } },
@@ -1619,139 +2371,303 @@ internal fun GameScreen(
 @Composable
 internal fun ResultScreen(bout: BoutOutcome, name: String, onRematch: () -> Unit, onHome: () -> Unit) {
     BackHandler(onBack = onHome)
-    val title = when (bout.result) {
-        SessionResults.WIN -> "VICTORY"
-        SessionResults.DRAW -> "DRAW"
-        SessionResults.RESIGN -> "RESIGNED"
-        else -> "DEFEAT"
+    val reducedMotion = LocalReducedMotion.current
+    val won = bout.result == SessionResults.WIN
+    val draw = bout.result == SessionResults.DRAW
+    val margin = bout.score - bout.botScore
+    val nearLoss = !won && !draw && bout.botScore > 0 &&
+        -margin <= maxOf(50, (bout.botScore * 0.10).toInt())
+    val title = when {
+        won -> "JEET!"
+        draw -> "DRAW"
+        bout.result == SessionResults.RESIGN -> "QUIT"
+        nearLoss -> "Close!"
+        else -> "Again!"
     }
-    val titleColor = if (bout.result == SessionResults.WIN) MidnightArena.Lime else MidnightArena.Text
+    val titleColor = if (won) MidnightArena.Lime else MidnightArena.Text
     val summary = remember(bout.sessionId) {
         Analysis.summarize(bout.samples.ifEmpty { bout.answers.map { it.toPresetSample() } })
     }
     val fastest = bout.fastestMs ?: bout.answers.filter { it.correct }.minOfOrNull { it.solveMs }
     val delta = bout.ratingAfter - bout.ratingBefore
     val nextBand = Rating.nextBand(bout.ratingAfter)
+    // Honest stars: win, big margin, sharp accuracy.
+    val accuracy = if (bout.attempted == 0) 0.0
+        else bout.correct.toDouble() / bout.attempted
+    val stars = if (!won) 0 else 1 +
+        (if (bout.botScore > 0 && margin >= bout.botScore * 0.15) 1 else 0) +
+        (if (accuracy >= 0.9 && bout.attempted >= 5) 1 else 0)
+    val nextRival = if (won && bout.bot.tier < 8 && !bout.placement)
+        BotProfile.forTier(bout.bot.tier + 1) else null
+    var showDetails by remember(bout.sessionId) { mutableStateOf(false) }
+    val raceMax = maxOf(bout.score, bout.botScore, 1).toFloat()
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            Spacer(Modifier.height(20.dp))
-            Text(title, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 64.sp,
-                color = titleColor, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            Text("${bout.gameName} vs ${bout.bot.name} · ${bout.durationLabel}" + if (bout.placement) " · Placement ${bout.placementGamesAfter}/5" else "",
-                color = MidnightArena.Muted, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
+            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                VictoryBurst(
+                    modifier = Modifier.fillMaxWidth().height(240.dp),
+                    animate = !reducedMotion,
+                    victory = won,
+                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    RivalAvatar(
+                        tier = bout.bot.tier,
+                        modifier = Modifier.size(150.dp),
+                        mood = if (won) RivalMood.BEATEN else RivalMood.HAPPY,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(title, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        fontSize = 72.sp, lineHeight = 72.sp, color = titleColor)
+                }
+            }
+            Text(
+                "${bout.gameName} · ${bout.bot.name}" +
+                    if (bout.placement) " · ${bout.placementGamesAfter}/5" else "",
+                color = MidnightArena.Muted, modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center, fontSize = 14.sp,
+            )
+            if (stars > 0) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    repeat(3) { i ->
+                        Glyph(
+                            kind = GlyphKind.STAR,
+                            modifier = Modifier.size(40.dp),
+                            tint = if (i < stars) MidnightArena.Gold
+                                else MidnightArena.Faint,
+                        )
+                    }
+                }
+            }
+            if (nearLoss) {
+                Spacer(Modifier.height(8.dp))
+                Text("${-margin} pts short", fontFamily = BarlowCondensed,
+                    fontWeight = FontWeight.Bold, fontSize = 26.sp,
+                    color = MidnightArena.Rose, modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center)
+            }
+            Spacer(Modifier.height(18.dp))
             GlassCard(Modifier.fillMaxWidth(), cornerRadius = 32.dp) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        PlayerMedallion(initials = name.take(2).uppercase().ifBlank { "π" }, size = 76.dp,
-                            winner = bout.result == SessionResults.WIN)
+                        PlayerMedallion(
+                            initials = name.take(2).uppercase().ifBlank { "π" },
+                            size = 64.dp, winner = won,
+                        )
                         Spacer(Modifier.height(6.dp))
-                        Text("YOU", color = MidnightArena.Lime, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        CountUpText(target = bout.score, style = MaterialTheme.typography.displayMedium.copy(
-                            fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold))
+                        Text("YOU", color = MidnightArena.Lime,
+                            fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        CountUpNumber(
+                            value = bout.score, modifier = Modifier, fontSize = 52.sp,
+                            color = MidnightArena.Text, animate = !reducedMotion,
+                        )
                     }
                     Text("VS", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
                         color = MidnightArena.Faint, fontSize = 22.sp)
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        BotMedallion(tier = bout.bot.tier, size = 76.dp)
+                        RivalAvatar(
+                            tier = bout.bot.tier, modifier = Modifier.size(64.dp),
+                            mood = if (won) RivalMood.BEATEN else RivalMood.HAPPY,
+                        )
                         Spacer(Modifier.height(6.dp))
-                        Text(bout.bot.name.uppercase(), color = MidnightArena.Muted, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        Text("%,d".format(bout.botScore), fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                            fontSize = 44.sp, color = MidnightArena.Muted)
+                        Text(bout.bot.name.uppercase(), color = MidnightArena.Muted,
+                            fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("%,d".format(bout.botScore), fontFamily = BarlowCondensed,
+                            fontWeight = FontWeight.Bold, fontSize = 44.sp,
+                            color = MidnightArena.Muted)
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text("${bout.correct} correct of ${bout.attempted} attempted", color = MidnightArena.Faint,
-                    modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, fontSize = 13.sp)
-            }
-            Spacer(Modifier.height(14.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        SectionLabel("Rating")
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text("%,d".format(bout.ratingBefore), color = MidnightArena.Muted, fontSize = 22.sp)
-                            Text("  →  ", color = MidnightArena.Faint)
-                            CountUpText(target = bout.ratingAfter, startFrom = bout.ratingBefore,
-                                style = MaterialTheme.typography.headlineLarge.copy(
-                                    fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold))
-                            Spacer(Modifier.width(8.dp))
-                            Text(if (delta >= 0) "+$delta" else "$delta",
-                                color = if (delta >= 0) MidnightArena.Lime else MidnightArena.Rose,
-                                fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = 4.dp))
-                        }
-                    }
-                    StatChip(Rating.bandFor(bout.ratingAfter).name, icon = Icons.Filled.EmojiEvents,
-                        tint = MidnightArena.Violet)
-                }
-                if (nextBand != null) {
-                    Spacer(Modifier.height(12.dp))
-                    LinearProgressIndicator(progress = { Rating.progressInBand(bout.ratingAfter) },
-                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
-                        color = MidnightArena.Lime, trackColor = MidnightArena.Elevated)
-                    Spacer(Modifier.height(6.dp))
-                    Text("Progress to ${nextBand.name} · ${bout.ratingAfter} / ${nextBand.minRating}",
-                        color = MidnightArena.Muted, fontSize = 12.sp)
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            GlassCard(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SectionLabel("Solve quality")
-                    Spacer(Modifier.weight(1f))
-                    if (fastest != null) StatChip("Fastest ${"%.1f".format(fastest / 1000.0)}s",
-                        icon = Icons.Filled.Bolt, tint = MidnightArena.Lime)
                 }
                 Spacer(Modifier.height(14.dp))
-                if (summary.total == 0) {
-                    Text("No answers recorded this bout.", color = MidnightArena.Muted)
-                } else {
-                    Row(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(7.dp))) {
-                        SolveClass.entries.forEach { sc ->
-                            val f = summary.fractionOf(sc).toFloat()
-                            if (f > 0f) Box(Modifier.weight(f).fillMaxHeight().background(solveColor(sc)))
-                        }
+                RaceTrack(
+                    playerFraction = bout.score / raceMax,
+                    rivalFraction = bout.botScore / raceMax,
+                    rivalTier = bout.bot.tier,
+                    modifier = Modifier.fillMaxWidth().height(64.dp),
+                    animate = !reducedMotion,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("${bout.correct}/${bout.attempted} correct",
+                    color = MidnightArena.Faint, modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(14.dp))
+            // Rewards: icon + number only.
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (bout.piesEarned > 0) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.COIN, "+${bout.piesEarned}",
+                            MidnightArena.Gold, 28.dp, 28.sp)
+                        Text("Pies", color = MidnightArena.Muted, fontSize = 12.sp)
                     }
-                    Spacer(Modifier.height(12.dp))
-                    SolveClass.entries.chunked(3).forEach { row ->
-                        Row(Modifier.fillMaxWidth()) {
-                            row.forEach { sc ->
-                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                    Box(Modifier.size(9.dp).clip(CircleShape).background(solveColor(sc)))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("${sc.label} ${summary.countOf(sc)}", color = MidnightArena.Muted, fontSize = 13.sp)
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
+                }
+                if (bout.xpEarned > 0) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.STAR, "+${bout.xpEarned}",
+                            MidnightArena.Violet, 28.dp, 28.sp)
+                        Text("XP", color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
+                }
+                if (bout.rated) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(
+                            if (delta < 0) GlyphKind.SHIELD else GlyphKind.TROPHY,
+                            if (delta >= 0) "+$delta" else "$delta",
+                            when {
+                                delta > 0 -> MidnightArena.Lime
+                                delta < 0 -> MidnightArena.Rose
+                                else -> MidnightArena.Muted
+                            },
+                            28.dp, 28.sp,
+                        )
+                        Text("Rating %,d".format(bout.ratingAfter),
+                            color = MidnightArena.Muted, fontSize = 12.sp)
+                    }
+                }
+                if (bout.streakDays > 0) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphNumber(GlyphKind.FLAME, bout.streakDays.toString(),
+                            MidnightArena.Lime, 28.dp, 28.sp)
+                        Text("Streak", color = MidnightArena.Muted, fontSize = 12.sp)
                     }
                 }
             }
-            Spacer(Modifier.height(14.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (bout.xpEarned > 0) item { StatChip("+${bout.xpEarned} XP", icon = Icons.Filled.Star, tint = MidnightArena.Violet) }
-                if (bout.piesEarned > 0) item { StatChip("+${bout.piesEarned} Pies", icon = Icons.Filled.Paid, tint = MidnightArena.Gold) }
-                if (bout.streakDays > 0) item { StatChip("Streak day ${bout.streakDays}",
-                    icon = Icons.Filled.LocalFireDepartment, tint = MidnightArena.Lime) }
+            if (nextBand != null && bout.rated) {
+                Spacer(Modifier.height(16.dp))
+                LinearProgressIndicator(
+                    progress = { Rating.progressInBand(bout.ratingAfter) },
+                    modifier = Modifier.fillMaxWidth().height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = MidnightArena.Lime, trackColor = MidnightArena.Elevated,
+                )
+                Spacer(Modifier.height(6.dp))
+                GlyphNumber(GlyphKind.TARGET,
+                    "${nextBand.minRating - bout.ratingAfter} to ${nextBand.name}",
+                    MidnightArena.Muted, 18.dp, 16.sp)
+            }
+            if (nextRival != null) {
+                Spacer(Modifier.height(16.dp))
+                GlassCard(Modifier.fillMaxWidth(), borderColor = MidnightArena.Violet) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RivalAvatar(tier = nextRival.tier, modifier = Modifier.size(60.dp),
+                            mood = RivalMood.FIERCE, locked = true)
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Next: ${nextRival.name}", fontWeight = FontWeight.Bold,
+                                fontSize = 20.sp, color = MidnightArena.Text)
+                            StrengthFlames(tier = nextRival.tier,
+                                modifier = Modifier.height(20.dp))
+                        }
+                        Glyph(kind = GlyphKind.LOCK, modifier = Modifier.size(24.dp))
+                    }
+                }
             }
             Spacer(Modifier.height(22.dp))
             PrimaryCta(
                 text = if (bout.placement && bout.placementGamesAfter < 5)
-                    "Next placement game ${bout.placementGamesAfter + 1} of 5" else "Rematch",
-                onClick = onRematch, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(10.dp))
+                    "NEXT · ${bout.placementGamesAfter + 1}/5" else "REMATCH",
+                onClick = onRematch, modifier = Modifier.fillMaxWidth(),
+                icon = Icons.AutoMirrored.Filled.ArrowForward,
+            )
+            Spacer(Modifier.height(12.dp))
             val shareContext = LocalContext.current
-            OutlinedButton(onClick = { ShareCard.share(shareContext, bout, name) },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
-                Icon(Icons.Filled.Share, null, tint = MidnightArena.Lime)
-                Spacer(Modifier.width(8.dp))
-                Text("Share result card", color = MidnightArena.Lime, fontWeight = FontWeight.Bold)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { ShareCard.share(shareContext, bout, name) }) {
+                    Icon(Icons.Filled.Share, "Share", tint = MidnightArena.Lime)
+                }
+                Spacer(Modifier.width(18.dp))
+                IconButton(onClick = onHome) {
+                    Icon(Icons.Filled.Home, "Home", tint = MidnightArena.Muted)
+                }
+                Spacer(Modifier.width(18.dp))
+                IconButton(onClick = { showDetails = !showDetails }) {
+                    Icon(
+                        if (showDetails) Icons.Filled.ExpandLess
+                        else Icons.Filled.ExpandMore,
+                        "Details", tint = MidnightArena.Muted,
+                    )
+                }
             }
-            Spacer(Modifier.height(4.dp))
-            TextButton(onClick = onHome, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text("Back to Arena", color = MidnightArena.Muted)
+            if (showDetails) {
+                Spacer(Modifier.height(8.dp))
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SectionLabel("Solve quality")
+                        Spacer(Modifier.weight(1f))
+                        if (fastest != null) {
+                            GlyphNumber(GlyphKind.BOLT,
+                                "%.1fs".format(fastest / 1000.0),
+                                MidnightArena.Lime, 18.dp, 16.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    if (summary.total == 0) {
+                        Text("No answers recorded.", color = MidnightArena.Muted)
+                    } else {
+                        Row(Modifier.fillMaxWidth().height(14.dp)
+                            .clip(RoundedCornerShape(7.dp))) {
+                            SolveClass.entries.forEach { sc ->
+                                val f = summary.fractionOf(sc).toFloat()
+                                if (f > 0f) Box(
+                                    Modifier.weight(f).fillMaxHeight()
+                                        .background(solveColor(sc)),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        SolveClass.entries.chunked(3).forEach { row ->
+                            Row(Modifier.fillMaxWidth()) {
+                                row.forEach { sc ->
+                                    Row(Modifier.weight(1f),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        Box(Modifier.size(9.dp).clip(CircleShape)
+                                            .background(solveColor(sc)))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("${sc.label} ${summary.countOf(sc)}",
+                                            color = MidnightArena.Muted, fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                        }
+                    }
+                    if (bout.difficulty != BoutDifficulty.STANDARD && bout.rated) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Glyph(kind = difficultyGlyph(bout.difficulty),
+                                modifier = Modifier.size(20.dp))
+                            Text(
+                                when {
+                                    bout.difficulty == BoutDifficulty.EASY && delta == 0 && !won ->
+                                        "Easy · no rating lost"
+                                    bout.difficulty == BoutDifficulty.EASY ->
+                                        "Easy · gentler rival"
+                                    else -> "Hard · bonus rewards"
+                                },
+                                color = MidnightArena.Muted, fontSize = 13.sp,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

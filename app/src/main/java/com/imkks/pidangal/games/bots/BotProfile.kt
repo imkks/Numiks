@@ -90,6 +90,15 @@ class BotSimulator(
         return sample.toLong().coerceIn(MIN_SOLVE_MS, MAX_SOLVE_MS)
     }
 
+    /**
+     * Next solve time scaled by [solveScale] (per-game bot pacing, e.g.
+     * Ability 1.8×, Fastest Finger tier taper), clamped like
+     * [nextSolveMs]. Consumes the same random stream as [nextSolveMs].
+     */
+    fun nextScaledSolveMs(solveScale: Double): Long =
+        (nextSolveMs() * solveScale).toLong()
+            .coerceIn(MIN_SOLVE_MS, MAX_SOLVE_MS)
+
     /** Accuracy roll for one question. */
     fun willAnswerCorrectly(): Boolean = random.nextDouble() < profile.accuracy
 
@@ -101,8 +110,9 @@ class BotSimulator(
      * the gap between answers) until [durationMs]. Points use the same
      * scoring as the player — base 100, speed bonus of [BotEvent.solveMs]
      * against [parMs], combo multiplier on the bot's own streak — so the
-     * race is apples-to-apples. Pass the player's headline par
-     * (`SprintScoring.parMsFor(playerRating)` / `SprintSession.parMs`).
+     * race is apples-to-apples. Pass the player's average preset par
+     * (`SprintScoring.botParMsFor(contentRating)` / `SprintSession.parMs`,
+     * row 9) — not the MIXED headline par, which overpaid the bot.
      * Events are in ascending [BotEvent.atMs], all ≤ [durationMs].
      */
     fun schedule(
@@ -116,8 +126,7 @@ class BotSimulator(
         var combo = 0
         var total = 0
         while (true) {
-            val rawSolveMs = nextSolveMs()
-            val solveMs = (rawSolveMs * solveScale).toLong().coerceIn(MIN_SOLVE_MS, MAX_SOLVE_MS)
+            val solveMs = nextScaledSolveMs(solveScale)
             atMs += solveMs
             if (atMs > durationMs) break
             val correct = willAnswerCorrectly()

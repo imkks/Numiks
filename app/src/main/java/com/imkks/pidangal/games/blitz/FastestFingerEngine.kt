@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.blitz
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.PresetSample
 import com.imkks.pidangal.games.bots.BotProfile
 import com.imkks.pidangal.games.bots.BotSimulator
@@ -172,9 +173,17 @@ data class FastestFingerResult(
  * correctness, from [BotSimulator]) is precomputed when the question is
  * served, indexed by question order and independent of player timing —
  * same (rating, seed, botProfile) plus same player actions replay
- * exactly. The bot's answer lands at `questionShownAtMs + botSolveMs`;
- * ties go to the bot (its event at time t is processed before a player
- * submit at time t), so the player must be strictly first.
+ * exactly. The bot's answer lands at `questionShownAtMs + botSolveMs`,
+ * where botSolveMs carries the row 8 handicap: solve times are scaled
+ * by [botSolveScaleForTier] (1.3× at tiers 1–2, tapering to 1.0× by
+ * tier 4) because this is the purest speed race and the bot's Sprint
+ * median otherwise ignores that the player is typing on a phone keypad.
+ * Ties: at tiers 1–2 a player submit landing exactly when the bot
+ * answers wins the question (row 8); at tier 3+ ties go to the bot
+ * (its event at time t is processed before a player submit at time t).
+ * Questions are generated at the content rating for [difficulty]
+ * (Easy caps at band 1); the bot tier itself is chosen by the caller
+ * (Root applies `BoutDifficulty.adjustedTier`).
  *
  * Per-question timeout: [QUESTION_TIMEOUT_MS] (10 s) from shown. If the
  * bot answers wrong it locks out and the player has until the timeout;
@@ -201,10 +210,17 @@ class FastestFingerSession(
     seed: Long,
     val botProfile: BotProfile,
     val durationMs: Long = DEFAULT_DURATION_MS,
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
     // Separate RNG streams for questions vs bot attempts so the bot's
     // per-question attempts don't correlate with question content.
-    private val generator = SprintGenerator(rating, seed xor QUESTION_SEED_SALT)
+    private val generator = SprintGenerator(rating, seed xor QUESTION_SEED_SALT, difficulty)
+
+    /** Content rating after [difficulty] (see [SprintGenerator.contentRating]). */
+    val contentRating: Int get() = generator.contentRating
+
+    /** Row 8: exact-tie submits go to the player at tiers 1–2. */
+    val tiesToPlayer: Boolean get() = botProfile.tier <= TIE_TO_PLAYER_MAX_TIER
     private val botSimulator = BotSimulator(seed xor BOT_SEED_SALT, botProfile)
     private val records = mutableListOf<FastestFingerRecord>()
 
@@ -315,10 +331,17 @@ class FastestFingerSession(
                 finished = true,
             )
         }
-        // Process bot/timeout resolutions first (ties go to the bot), but
-        // don't buzzer-finish at exactly durationMs before the player gets
-        // their at-the-buzzer answer in.
-        advanceInternal(atMs, finishAtBuzzer = false)
+        // Process bot/timeout resolutions first, but don't buzzer-finish
+        // at exactly durationMs before the player gets their at-the-buzzer
+        // answer in. At tiers 1–2 ties go to the player (row 8): only
+        // resolutions strictly before atMs are processed, so a submit
+        // landing exactly on the bot's answer time is judged first. (If
+        // that submit is wrong, the bot event is still pending and the
+        // next advanceTo(atMs) resolves it.)
+        advanceInternal(
+            if (tiesToPlayer) atMs - 1 else atMs,
+            finishAtBuzzer = false,
+        )
         if (questionIndex != aimedIndex || currentResolved) {
             val record = records.lastOrNull { it.index == aimedIndex }
             if (atMs >= durationMs && !isFinished) finishAtBuzzer()
@@ -440,7 +463,9 @@ class FastestFingerSession(
 
     private fun armBotAttempt(shownAtMs: Long) {
         questionShownAtMs = shownAtMs
-        botSolveMs = botSimulator.nextSolveMs()
+        botSolveMs = botSimulator.nextScaledSolveMs(
+            botSolveScaleForTier(botProfile.tier),
+        )
         botWillBeCorrect = botSimulator.willAnswerCorrectly()
         botAnswerAtMs = shownAtMs + botSolveMs
         botResolved = false
@@ -618,6 +643,20 @@ class FastestFingerSession(
 
     companion object {
         const val DEFAULT_DURATION_MS = 60_000L
+
+        /** Highest tier where exact ties go to the player (row 8). */
+        const val TIE_TO_PLAYER_MAX_TIER = 2
+
+        /**
+         * Bot solve-time handicap by tier (row 8): 1.3× at tiers 1–2,
+         * tapering through 1.15× at tier 3 to 1.0× from tier 4 up —
+         * the top of the ladder is untouched.
+         */
+        fun botSolveScaleForTier(tier: Int): Double = when {
+            tier <= 2 -> 1.3
+            tier == 3 -> 1.15
+            else -> 1.0
+        }
 
         /** Per-question timeout from shown; see class doc. */
         const val QUESTION_TIMEOUT_MS = 10_000L

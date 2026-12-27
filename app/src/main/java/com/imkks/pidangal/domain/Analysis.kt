@@ -73,8 +73,14 @@ object Analysis {
     /** Wrong answers faster than this × par are [SolveClass.FREEZE]. */
     const val FREEZE_RATIO = 0.4
 
-    /** Minimum answers before any insight is shown (honest-data rule, plan §4.9). */
-    const val MIN_SAMPLE_FOR_INSIGHT = 30
+    /**
+     * Minimum answers before any insight is shown (honest-data rule, plan
+     * §4.9). Lowered 30 → 10 (difficulty report row 21) so weak-family
+     * drill guidance reaches a beginner in their first session or two
+     * instead of after ~30 answers; [MIN_PRESET_SAMPLE] still guards
+     * calling out any single preset on thin data.
+     */
+    const val MIN_SAMPLE_FOR_INSIGHT = 10
 
     /** Minimum answers in one preset before it can be called out as weak. */
     const val MIN_PRESET_SAMPLE = 8

@@ -1,11 +1,16 @@
 package com.imkks.pidangal.data
 
 import androidx.room.withTransaction
+import com.imkks.pidangal.domain.Economy
+import com.imkks.pidangal.domain.Rating
+import com.imkks.pidangal.domain.Streak
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 
 /**
  * Local-date helpers. Streak/quest dates are local `yyyy-MM-dd` strings in
@@ -72,7 +77,7 @@ class PiRepository(
     /** Null until onboarding completes — UI shows the first-run state, never fake data. */
     val profile: Flow<Profile?> = profileDao.observe()
 
-    /** OVERALL rating; seeded at 1200 / placement not done by [ensureSeeded]. */
+    /** OVERALL rating; seeded at [STARTING_RATING] / placement not done by [ensureSeeded]. */
     val overallRating: Flow<RatingState?> = ratingDao.observe(RatingScopes.OVERALL)
 
     val ratings: Flow<List<RatingState>> = ratingDao.observeAll()
@@ -153,12 +158,27 @@ class PiRepository(
 
     /**
      * Creates starting-state rows if absent. Idempotent; safe on every launch.
-     * Seeds: OVERALL rating 1200 (placement not done), Seedhi level 1,
-     * 0 shields. Deliberately does NOT create a [Profile] — that appears only
-     * when the player finishes onboarding.
+     * Seeds: OVERALL rating [STARTING_RATING] (1000, placement not done),
+     * category ratings at `min(overall, 1000)`, Seedhi level 1, 0 shields.
+     * Deliberately does NOT create a [Profile] — that appears only when the
+     * player finishes onboarding.
+     *
+     * Existing installs (seeded at the old 1200): the OVERALL rating is never
+     * rewritten here, but unplayed category rows that would ambush the
+     * player (value more than overall + 100) are clamped down to
+     * `min(value, overall, 1000)` — migration-free, no schema change. The
+     * `overall + 100` condition is what preserves a Fast onboarding seed
+     * (overall 1200 / categories 1200, see [applyOnboardingSkill]) and any
+     * category already within reach of the overall rating; difficulty is
+     * additionally capped at read time by [categoryDifficultyRating].
+     *
+     * Also records the first-play date in prefs on first launch (backfilled
+     * from the earliest recorded activity for existing installs) so the
+     * first-week quest set has a stable start.
      */
     suspend fun ensureSeeded() {
         db.withTransaction { seedStartingRows() }
+        resolveFirstPlayDate(DateKeys.today())
     }
 
     private suspend fun seedStartingRows() {
@@ -171,21 +191,90 @@ class PiRepository(
                 placementGames = 0,
             ),
         )
+        val overall = ratingDao.get(RatingScopes.OVERALL)?.value ?: STARTING_RATING
         for (scope in RatingScopes.CATEGORIES) {
             ratingDao.insertIgnore(
                 RatingState(
                     scope = scope,
-                    value = STARTING_RATING,
+                    value = categorySeedRating(overall),
                     gamesPlayed = 0,
                     placementDone = true,
                     placementGames = 0,
                 ),
             )
+            val row = ratingDao.get(scope) ?: continue
+            if (row.gamesPlayed == 0 && row.value > overall + CATEGORY_DIFFICULTY_HEADROOM) {
+                val clamped = minOf(row.value, overall, CATEGORY_SEED_MAX_RATING)
+                if (clamped < row.value) {
+                    ratingDao.upsert(row.copy(value = clamped))
+                }
+            }
         }
         seedhiDao.insertIgnore(
             SeedhiProgress(id = 1, level = 1, puzzleIdx = 0, combo = 0, skipsDate = "", skipsUsed = 0),
         )
         shieldDao.insertIgnore(ShieldState(id = 1, count = 0, lastEarnedStreakDay = 0))
+    }
+
+    /**
+     * Applies the onboarding skill choice (difficulty report row 5):
+     * New = 900, Okay = 1000, Fast = 1200. Sets the OVERALL rating and every
+     * unplayed category seed to [startRating] (coerced into 900..1200).
+     *
+     * Only applies before any rated game and while placement is not done —
+     * after that it is a no-op returning false, so re-running onboarding or
+     * a double-tap can never rewrite an earned rating. Calling it again
+     * with a different value before the first game simply re-seeds (the
+     * player changed their mind in setup). Returns true when applied.
+     */
+    suspend fun applyOnboardingSkill(startRating: Int): Boolean = db.withTransaction {
+        seedStartingRows()
+        val overall = ratingDao.get(RatingScopes.OVERALL) ?: return@withTransaction false
+        if (overall.placementDone || overall.placementGames > 0 || overall.gamesPlayed > 0) {
+            return@withTransaction false
+        }
+        val start = startRating.coerceIn(ONBOARDING_MIN_RATING, ONBOARDING_MAX_RATING)
+        ratingDao.upsert(overall.copy(value = start))
+        for (scope in RatingScopes.CATEGORIES) {
+            val row = ratingDao.get(scope) ?: continue
+            if (row.gamesPlayed == 0) {
+                ratingDao.upsert(row.copy(value = start))
+            }
+        }
+        true
+    }
+
+    /**
+     * First-play local date (`yyyy-MM-dd`) for the first-week quest window:
+     * the value persisted in prefs, backfilled from the earliest recorded
+     * activity (profile creation, session, streak day, quest row) for
+     * installs that predate the pref. Null only when prefs are absent and
+     * no activity exists yet.
+     */
+    suspend fun firstPlayDate(): String? =
+        prefs?.firstPlayDate?.first() ?: derivedFirstPlayDate()
+
+    /**
+     * Resolves (and, when prefs are available, persists set-once) the
+     * first-play date, falling back to [forDate] when nothing is recorded.
+     * Existing installs get their earliest activity date, so a player who
+     * started weeks ago goes straight to the standard quest set instead of
+     * restarting a "first week" on upgrade.
+     */
+    private suspend fun resolveFirstPlayDate(forDate: String): String {
+        prefs?.firstPlayDate?.first()?.let { return it }
+        val candidate = derivedFirstPlayDate() ?: forDate
+        return prefs?.ensureFirstPlayDate(candidate) ?: candidate
+    }
+
+    /** Earliest activity date in Room, or null for a brand-new install. */
+    private suspend fun derivedFirstPlayDate(): String? {
+        val candidates = mutableListOf<String>()
+        profileDao.get()?.let { candidates += DateKeys.of(it.createdAt) }
+        sessionDao.getAll().minOfOrNull { it.endedAt }?.let { candidates += DateKeys.of(it) }
+        streakDao.getAll().minOfOrNull { it.date }?.let { candidates += it }
+        questDao.getAll().minOfOrNull { it.date }?.let { candidates += it }
+        return candidates.minOrNull()
     }
 
     /**
@@ -213,6 +302,7 @@ class PiRepository(
             it.setDailyGoalMin(dailyGoalMin)
             it.setOnboardingDone(true)
         }
+        resolveFirstPlayDate(DateKeys.today())
     }
 
     // ------------------------------------------------------------------ Sessions
@@ -349,15 +439,105 @@ class PiRepository(
         }
     }
 
+    /**
+     * Awards [Economy.SEEDHI_CLUB1_SOLVE_PIES] for solving one Club-1 Pi
+     * Seedhi puzzle (row 20), once per puzzle. [levelKey] must stably
+     * identify the puzzle (e.g. `"L3:P2"` for level 3, puzzle index 2) —
+     * replays/retries of the same puzzle pay 0. Returns Pies credited
+     * (2 or 0). Callers must only call this for Club-1 solves.
+     */
+    suspend fun awardSeedhiClub1SolvePies(levelKey: String): Int {
+        // Tolerate callers passing the full ledger key already.
+        val key = levelKey.trim().removePrefix("seedhi:club1:")
+        if (key.isEmpty()) return 0
+        val inserted = ledgerDao.insertPiesIgnore(
+            PiesLedger(
+                idempotencyKey = Economy.seedhiClub1SolveKey(key),
+                delta = Economy.SEEDHI_CLUB1_SOLVE_PIES,
+                reason = "seedhi_club1_solve",
+                refId = key,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+        return if (inserted != -1L) Economy.SEEDHI_CLUB1_SOLVE_PIES else 0
+    }
+
+    /**
+     * Awards [Economy.DRILL_SET_PIES] for one completed Akhada Drill set
+     * (row 21), capped at [Economy.DRILL_DAILY_PIES_CAP] per local [date]
+     * (so at most 3 paid sets a day). Returns Pies credited (5 or 0 when
+     * this set already paid or the daily cap is reached).
+     *
+     * Pass [setKey] as a stable id for the set, generated when the set
+     * starts and reused on retry — that makes the award idempotent per set
+     * (`drill:<date>:set:<setKey>`) while still allowing 3 distinct sets a
+     * day to pay. With no [setKey] (legacy call sites) the next free daily
+     * slot key (`drill:<date>:set:1..3`) is allocated instead: the cap is
+     * still enforced, but a retry is indistinguishable from a new set and
+     * consumes another slot, so new call sites should pass [setKey].
+     */
+    suspend fun awardDrillSetPies(
+        setKey: String? = null,
+        date: String = DateKeys.today(),
+    ): Int {
+        val parsedDate = runCatching { LocalDate.parse(date) }.getOrNull() ?: return 0
+        return db.withTransaction {
+            val prefix = "drill:$parsedDate:set:"
+            val todaysKeys = ledgerDao.getAllPies()
+                .filter { it.idempotencyKey.startsWith(prefix) }
+            val paidToday = todaysKeys.sumOf { it.delta }
+            if (paidToday >= Economy.DRILL_DAILY_PIES_CAP) return@withTransaction 0
+            val key = setKey?.trim()?.ifEmpty { null } ?: run {
+                val taken = todaysKeys.map { it.idempotencyKey }.toSet()
+                val maxSlots = Economy.DRILL_DAILY_PIES_CAP / Economy.DRILL_SET_PIES
+                (1..maxSlots).firstOrNull { slot ->
+                    Economy.drillSetKey(parsedDate, slot.toString()) !in taken
+                }?.toString() ?: return@withTransaction 0
+            }
+            val ledgerKey = Economy.drillSetKey(parsedDate, key)
+            if (ledgerDao.piesKeyExists(ledgerKey)) return@withTransaction 0
+            val inserted = ledgerDao.insertPiesIgnore(
+                PiesLedger(
+                    idempotencyKey = ledgerKey,
+                    delta = Economy.DRILL_SET_PIES,
+                    reason = "drill_set",
+                    refId = key,
+                    createdAt = System.currentTimeMillis(),
+                ),
+            )
+            if (inserted != -1L) Economy.DRILL_SET_PIES else 0
+        }
+    }
+
     // ------------------------------------------------------------------ Quests
 
-    /** Seeds today's quest rows if absent. Idempotent; existing progress is kept. */
+    /**
+     * Seeds [date]'s quest rows if absent. Idempotent; existing progress is
+     * kept. With [definitions] null (the normal path) the set is chosen by
+     * [DailyQuests.definitionsFor]: Win 1 / Play 3 / Seedhi 1 during the
+     * first week from the first-play date, Win 2 / Play 3 / Seedhi 3 after
+     * (row 19). If rows already exist for [date] — e.g. seeded as the
+     * standard set earlier today, before an upgrade — only missing rows of
+     * that same set are added, never a second competing set. Any already
+     * complete but unclaimed rows auto-claim here too, so upgrading players
+     * collect rewards without hunting for a Claim button.
+     */
     suspend fun ensureTodayQuests(
         date: String = DateKeys.today(),
-        definitions: List<QuestDefinition> = DailyQuests.all,
+        definitions: List<QuestDefinition>? = null,
     ) {
+        val chosen = definitions ?: run {
+            val existingIds = questDao.getByDate(date).map { it.questId }.toSet()
+            when {
+                DailyQuests.WIN_1.id in existingIds || DailyQuests.SEEDHI_1.id in existingIds ->
+                    DailyQuests.firstWeek
+                DailyQuests.WIN_2.id in existingIds || DailyQuests.SEEDHI_3.id in existingIds ->
+                    DailyQuests.standard
+                else -> DailyQuests.definitionsFor(resolveFirstPlayDate(date), date)
+            }
+        }
         db.withTransaction {
-            for (definition in definitions) {
+            for (definition in chosen) {
                 questDao.insertIgnore(
                     QuestProgress(
                         questId = definition.id,
@@ -368,13 +548,17 @@ class PiRepository(
                     ),
                 )
             }
+            autoClaimCompletedQuests(date)
         }
     }
 
     /**
      * Adds [by] to a quest's progress (capped at target), creating the row
-     * with [target] first if needed. Already-claimed quests still track
-     * progress but cannot be claimed again.
+     * with [target] first if needed, and auto-claims in the same transaction
+     * when the bump completes the quest (row 19): Pies + XP credit exactly
+     * once under the quest ledger keys, plus the all-dailies bonus when the
+     * set completes. Already-claimed quests still track progress but never
+     * pay again.
      */
     suspend fun bumpQuestProgress(date: String, questId: String, by: Int, target: Int) {
         if (by <= 0) return
@@ -389,13 +573,16 @@ class PiRepository(
                 ),
             )
             questDao.bump(date, questId, by)
+            claimQuestLocked(date, questId)
         }
     }
 
     /**
-     * Bumps daily quests for one recorded bout: play3 always, win2 on a win.
-     * Legacy sprint1500 rows are still bumped if already present for [date].
-     * Call ONLY after [recordSession] returned true for that bout.
+     * Bumps daily quests for one recorded bout: play3 always, the seeded win
+     * quest (win1 in the first week, win2 after) on a win. Legacy
+     * sprint1500 rows are still bumped if already present for [date].
+     * Completion auto-claims. Call ONLY after [recordSession] returned true
+     * for that bout.
      */
     suspend fun applySessionToQuests(
         date: String,
@@ -405,30 +592,67 @@ class PiRepository(
         ensureTodayQuests(date)
         bumpQuestProgress(date, DailyQuests.PLAY_3.id, by = 1, target = DailyQuests.PLAY_3.target)
         if (isWin) {
-            bumpQuestProgress(date, DailyQuests.WIN_2.id, by = 1, target = DailyQuests.WIN_2.target)
+            val winQuest = seededQuest(date, DailyQuests.WIN_1, DailyQuests.WIN_2)
+            bumpQuestProgress(date, winQuest.id, by = 1, target = winQuest.target)
         }
         if (isSprintScore1500Plus && questDao.get(date, DailyQuests.SPRINT_1500.id) != null) {
-            questDao.bump(date, DailyQuests.SPRINT_1500.id, by = 1)
+            bumpQuestProgress(
+                date,
+                DailyQuests.SPRINT_1500.id,
+                by = 1,
+                target = DailyQuests.SPRINT_1500.target,
+            )
         }
-    }
-
-    /** Bumps today's Pi Seedhi daily quest (`seedhi3`) on each puzzle solve. */
-    suspend fun applySeedhiSolveToQuests(date: String) {
-        ensureTodayQuests(date)
-        bumpQuestProgress(date, DailyQuests.SEEDHI_3.id, by = 1, target = DailyQuests.SEEDHI_3.target)
     }
 
     /**
-     * Claims a completed quest: flips claimed atomically and credits
-     * [DailyQuests.REWARD_PIES] Pies under `quest:<date>:<questId>` and
-     * [com.imkks.pidangal.domain.Economy.QUEST_XP] XP. When this claim
-     * completes the full daily set, also credits [DailyQuests.ALL_BONUS_PIES]
-     * under `quest:<date>:all`.
+     * Bumps [date]'s Pi Seedhi daily quest (seedhi1 in the first week,
+     * seedhi3 after) on each puzzle solve. Completion auto-claims.
      */
-    suspend fun claimQuest(date: String, questId: String): Boolean = db.withTransaction {
-        val row = questDao.get(date, questId) ?: return@withTransaction false
-        if (row.claimed || row.progress < row.target) return@withTransaction false
-        if (questDao.markClaimed(date, questId) == 0) return@withTransaction false
+    suspend fun applySeedhiSolveToQuests(date: String) {
+        ensureTodayQuests(date)
+        val seedhiQuest = seededQuest(date, DailyQuests.SEEDHI_1, DailyQuests.SEEDHI_3)
+        bumpQuestProgress(date, seedhiQuest.id, by = 1, target = seedhiQuest.target)
+    }
+
+    /** Whichever of [firstWeek]/[standard] is actually seeded for [date]. */
+    private suspend fun seededQuest(
+        date: String,
+        firstWeek: QuestDefinition,
+        standard: QuestDefinition,
+    ): QuestDefinition =
+        if (questDao.get(date, firstWeek.id) != null) firstWeek else standard
+
+    /**
+     * Manual claim, kept for existing UI: rewards now auto-claim on
+     * completion, so this is normally a harmless idempotent no-op returning
+     * false. It still pays out a complete-but-unclaimed row (e.g. seeded
+     * before auto-claim existed) exactly once.
+     */
+    suspend fun claimQuest(date: String, questId: String): Boolean =
+        db.withTransaction { claimQuestLocked(date, questId) }
+
+    /** Auto-claims every complete unclaimed quest row for [date]. Caller holds the transaction. */
+    private suspend fun autoClaimCompletedQuests(date: String) {
+        for (row in questDao.getByDate(date)) {
+            if (!row.claimed && row.progress >= row.target) {
+                claimQuestLocked(date, row.questId)
+            }
+        }
+    }
+
+    /**
+     * Claims a completed quest inside the caller's transaction: flips
+     * claimed atomically and credits the quest's Pies under
+     * `quest:<date>:<questId>` and [Economy.QUEST_XP] XP. When this claim
+     * completes a full daily set (first-week or standard), also credits
+     * [DailyQuests.ALL_BONUS_PIES] under `quest:<date>:all`. Returns true
+     * only for the call that actually claimed.
+     */
+    private suspend fun claimQuestLocked(date: String, questId: String): Boolean {
+        val row = questDao.get(date, questId) ?: return false
+        if (row.claimed || row.progress < row.target) return false
+        if (questDao.markClaimed(date, questId) == 0) return false
 
         val reward = DailyQuests.byId(questId)?.piesReward ?: DailyQuests.REWARD_PIES
         ledgerDao.insertPiesIgnore(
@@ -443,17 +667,18 @@ class PiRepository(
         ledgerDao.insertXpIgnore(
             XpLedger(
                 idempotencyKey = "quest:xp:$date:$questId",
-                delta = com.imkks.pidangal.domain.Economy.QUEST_XP,
+                delta = Economy.QUEST_XP,
                 reason = "quest",
                 refId = questId,
                 createdAt = System.currentTimeMillis(),
             ),
         )
 
-        val todays = questDao.getByDate(date)
-        val dailyIds = DailyQuests.all.map { it.id }.toSet()
-        val dailyRows = todays.filter { it.questId in dailyIds }
-        if (dailyRows.size == dailyIds.size && dailyRows.all { it.claimed }) {
+        val rowsById = questDao.getByDate(date).associateBy { it.questId }
+        val setComplete = listOf(DailyQuests.firstWeek, DailyQuests.standard).any { set ->
+            set.all { definition -> rowsById[definition.id]?.claimed == true }
+        }
+        if (setComplete) {
             ledgerDao.insertPiesIgnore(
                 PiesLedger(
                     idempotencyKey = DailyQuests.bonusKey(date),
@@ -464,7 +689,7 @@ class PiRepository(
                 ),
             )
         }
-        true
+        return true
     }
 
     // ------------------------------------------------------------------ Streak / shields
@@ -502,16 +727,24 @@ class PiRepository(
     }
 
     /**
-     * Repairs a missed [date] (typically yesterday) by spending
-     * [com.imkks.pidangal.domain.Economy.STREAK_REPAIR_COST_PIES] (200 Pies)
+     * Repairs a missed [date] (typically yesterday) by spending Pies
      * atomically and covering [date] so the streak resumes intact.
-     * Idempotent by date key; returns false if already covered or balance is
-     * insufficient.
+     * The price scales with the streak being restored
+     * ([Economy.streakRepairCost]: 50 for ≤7 days up to the 200 cap) instead
+     * of the old flat 200. Pass [restoredStreakDays] when the UI already
+     * computed the streak this repair restores (so the displayed price and
+     * the charged price match exactly); when null it is derived from the
+     * streak rows. Idempotent by date key; returns false if already covered
+     * or balance is insufficient.
      */
-    suspend fun repairStreakWithPies(date: String): Boolean = db.withTransaction {
+    suspend fun repairStreakWithPies(
+        date: String,
+        restoredStreakDays: Int? = null,
+    ): Boolean = db.withTransaction {
         val day = streakDao.get(date)
         if (day != null && (day.qualified || day.shieldUsed)) return@withTransaction false
-        val cost = com.imkks.pidangal.domain.Economy.STREAK_REPAIR_COST_PIES
+        val streakDays = restoredStreakDays ?: restoredStreakLength(date)
+        val cost = Economy.streakRepairCost(streakDays)
         val key = "streak:repair:$date"
         if (ledgerDao.piesKeyExists(key)) return@withTransaction false
         if (ledgerDao.piesBalance() < cost) return@withTransaction false
@@ -527,6 +760,22 @@ class PiRepository(
         if (inserted == -1L) return@withTransaction false
         streakDao.upsert(StreakDay(date = date, qualified = false, shieldUsed = true))
         true
+    }
+
+    /**
+     * Length of the streak that covering [date] would restore: the covered
+     * run ending the day after [date] with [date] counted as covered (an
+     * unplayed "today" does not break it). At least 1.
+     */
+    private suspend fun restoredStreakLength(date: String): Int {
+        val parsed = runCatching { LocalDate.parse(date) }.getOrNull() ?: return 1
+        val rows = streakDao.getAll()
+        val qualified = rows.filter { it.qualified }
+            .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+        val shielded = rows.filter { it.shieldUsed }
+            .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }.toSet()
+        return Streak.currentStreak(qualified, parsed.plusDays(1), shielded + parsed)
+            .coerceAtLeast(1)
     }
 
     /**
@@ -604,11 +853,88 @@ class PiRepository(
     )
 
     companion object {
-        /** Rating before placement (Amateur I floor in the recovered bands). */
-        const val STARTING_RATING = 1200
+        /**
+         * Rating before placement: 1000, the Novice floor (difficulty
+         * report row 1; was 1200, which meant band-2 questions, a Tier-2
+         * default opponent and an instant Amateur I → Novice demotion on
+         * the first loss). Existing installs keep their stored overall
+         * rating — this only seeds new rows.
+         */
+        const val STARTING_RATING = 1000
+
+        /** Category seeds never start above this, however strong the overall. */
+        const val CATEGORY_SEED_MAX_RATING = 1000
+
+        /** Category difficulty may sit at most this far above the overall rating. */
+        const val CATEGORY_DIFFICULTY_HEADROOM = 100
+
+        /** Onboarding skill seeds (row 5): New 900 / Okay 1000 / Fast 1200. */
+        const val ONBOARDING_MIN_RATING = 900
+        const val ONBOARDING_MAX_RATING = 1200
+
         const val MAX_SHIELDS = 2
         const val SHIELD_EARN_EVERY_DAYS = 7
         const val METRIC_SCORE = "score"
         const val RECENT_SESSION_LIMIT = 20
+
+        /** Seed for a category first played at [overall] rating (row 4). */
+        fun categorySeedRating(overall: Int): Int =
+            minOf(overall, CATEGORY_SEED_MAX_RATING)
+
+        /**
+         * Rating that should drive category difficulty (question band,
+         * board size, opponent): the stored [category] value capped at
+         * overall + [CATEGORY_DIFFICULTY_HEADROOM], so a stale 1200 seed can
+         * never ambush a player whose overall rating already says weaker.
+         * Feature code must use this instead of the raw category value.
+         */
+        fun categoryDifficultyRating(overall: Int, category: Int): Int =
+            minOf(category, overall + CATEGORY_DIFFICULTY_HEADROOM)
+
+        /**
+         * Rating delta for a category bout. The K factor uses the OVERALL
+         * games played (row 4) — a new category must not re-arm K=40
+         * calibration swings on a player the overall rating already knows.
+         * For an unplayed category the delta is computed from the capped
+         * difficulty rating; for a played category from its stored value
+         * (a genuine specialist keeps their rating; only difficulty is
+         * capped). Pair with [categoryRatingAfter] to persist.
+         */
+        fun categoryRatingDelta(
+            category: RatingState,
+            overall: RatingState,
+            botRating: Int,
+            scoreFraction: Double,
+        ): Double {
+            val base = if (category.gamesPlayed == 0) {
+                categoryDifficultyRating(overall.value, category.value)
+            } else {
+                category.value
+            }
+            return Rating.delta(base, botRating, overall.gamesPlayed, scoreFraction)
+        }
+
+        /**
+         * Stored category value after a bout: [categoryRatingDelta] applied
+         * to the same base it was computed from (so an unplayed legacy 1200
+         * seed rebases to the capped difficulty rating instead of staying
+         * inflated), floored at [Rating.MIN_RATING]. Feature code should
+         * persist `category.copy(value = categoryRatingAfter(...),
+         * gamesPlayed = category.gamesPlayed + 1)`.
+         */
+        fun categoryRatingAfter(
+            category: RatingState,
+            overall: RatingState,
+            botRating: Int,
+            scoreFraction: Double,
+        ): Int {
+            val base = if (category.gamesPlayed == 0) {
+                categoryDifficultyRating(overall.value, category.value)
+            } else {
+                category.value
+            }
+            val delta = Rating.delta(base, botRating, overall.gamesPlayed, scoreFraction)
+            return (base + delta.roundToInt()).coerceAtLeast(Rating.MIN_RATING)
+        }
     }
 }

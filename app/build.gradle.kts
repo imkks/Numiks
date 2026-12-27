@@ -13,8 +13,8 @@ android {
         applicationId = "com.imkks.pidangal"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.0"
+        versionCode = 5
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     // Release signing: credentials come from the environment or a
@@ -49,7 +49,14 @@ android {
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     buildFeatures { compose = true }
     lint { abortOnError = true; checkReleaseBuilds = false }
-    testOptions { unitTests { isIncludeAndroidResources = true; all { it.maxHeapSize = "1536m"; it.forkEvery = 2; it.systemProperty("java.io.tmpdir", layout.buildDirectory.dir("test-tmp").get().asFile.apply { mkdirs() }.absolutePath) } } }
+    testOptions { unitTests { isIncludeAndroidResources = true; all {
+        it.maxHeapSize = "1536m"; it.forkEvery = 2
+        // Robolectric temp dir: recreate in doFirst, since :app:clean in the
+        // same invocation deletes a directory made at configuration time.
+        val testTmp = layout.buildDirectory.dir("test-tmp").get().asFile
+        it.systemProperty("java.io.tmpdir", testTmp.absolutePath)
+        it.doFirst { testTmp.mkdirs() }
+    } } }
 }
 kotlin {
     compilerOptions {

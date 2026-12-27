@@ -25,14 +25,57 @@ object Economy {
     const val TIER_UP_PIES = 100
     const val SEEDHI_CLUB_COMPLETE_PIES = 75
 
+    /**
+     * Showing up pays a little even in defeat (difficulty report row 18):
+     * a rated loss earns [LOSS_PIES], a draw [DRAW_PIES]. The win table is
+     * unchanged, so winning still pays 2.5–10× a loss. Callers apply
+     * [BoutDifficulty.adjustPies] on top for Easy/Hard bouts.
+     */
+    const val LOSS_PIES = 4
+    const val DRAW_PIES = 6
+
+    /** Per-solve Pies while in Pi Seedhi Club 1 (row 20), once per puzzle. */
+    const val SEEDHI_CLUB1_SOLVE_PIES = 2
+
+    /** Pies per completed Akhada Drill set (row 21), capped per local day. */
+    const val DRILL_SET_PIES = 5
+    const val DRILL_DAILY_PIES_CAP = 15
+
     // ---- Pies: spend ------------------------------------------------------
 
-    const val SEEDHI_HINT_COST_PIES = 20
-    const val EXTRA_SKIP_COST_PIES = 30
-    const val STREAK_SHIELD_COST_PIES = 150
+    // Help prices lowered (row 20) so a losing beginner's daily income
+    // actually covers a hint/skip instead of the escape hatches being
+    // decorative exactly when they are needed.
+    const val SEEDHI_HINT_COST_PIES = 10
+    const val EXTRA_SKIP_COST_PIES = 20
+    const val STREAK_SHIELD_COST_PIES = 100
     const val XP_BOOSTER_15MIN_COST_PIES = 60
     const val XP_BOOSTER_24H_COST_PIES = 250
+
+    /**
+     * Maximum (legacy flat) streak-repair price. The price actually charged
+     * scales with the streak being restored — see [streakRepairCost].
+     * Kept so older call sites keep compiling; new UI must display
+     * `streakRepairCost(restoredStreakDays)`, not this constant.
+     */
     const val STREAK_REPAIR_COST_PIES = 200
+
+    /**
+     * Streak-repair price for restoring a streak of [streakDays] days
+     * (row 20): proportionate to what is being saved instead of a flat 200
+     * that cost a new player ~13 days of income.
+     *
+     * - streak ≤ 7 days → 50 Pies
+     * - 8–14 days → 100 Pies
+     * - 15–30 days → 150 Pies
+     * - 31+ days → 200 Pies ([STREAK_REPAIR_COST_PIES], the cap)
+     */
+    fun streakRepairCost(streakDays: Int): Int = when {
+        streakDays <= 7 -> 50
+        streakDays <= 14 -> 100
+        streakDays <= 30 -> 150
+        else -> STREAK_REPAIR_COST_PIES
+    }
 
     // ---- XP ---------------------------------------------------------------
 
@@ -112,6 +155,18 @@ object Economy {
      * deliberately date-free. Band name is slugified (`Amateur I` →
      * `tierup:amateur-i`).
      */
+    /** Club-1 Seedhi solve award for one puzzle, e.g. `seedhi:club1:L3:P2`. */
+    fun seedhiClub1SolveKey(levelKey: String): String = "seedhi:club1:$levelKey"
+
+    /**
+     * Drill-set award for one set on one local date, e.g.
+     * `drill:2026-12-27:set:<setKey>`. [setKey] must be a stable id for the
+     * set (generated when the set starts) so a retry re-uses the same key
+     * and cannot double-pay; distinct sets on the same day pay up to
+     * [DRILL_DAILY_PIES_CAP] in total.
+     */
+    fun drillSetKey(date: LocalDate, setKey: String): String = "drill:$date:set:$setKey"
+
     fun tierUpKey(bandName: String): String {
         val slug = bandName.trim().lowercase()
             .replace(Regex("[^a-z0-9]+"), "-")

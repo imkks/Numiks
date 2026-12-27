@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.blitz
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.games.bots.BotProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -286,5 +287,53 @@ class FastestFingerEngineTest {
             // Sample comes from the answered question, not the open one.
             session.answers[0].toPresetSample()?.preset,
         )
+    }
+
+    @Test
+    fun `bot solve scale tapers 1_3x at tiers 1-2 to 1_0x by tier 4`() {
+        assertEquals(1.3, FastestFingerSession.botSolveScaleForTier(1), 1e-9)
+        assertEquals(1.3, FastestFingerSession.botSolveScaleForTier(2), 1e-9)
+        assertEquals(1.15, FastestFingerSession.botSolveScaleForTier(3), 1e-9)
+        for (tier in 4..8) {
+            assertEquals(1.0, FastestFingerSession.botSolveScaleForTier(tier), 1e-9)
+        }
+    }
+
+    @Test
+    fun `ties go to player at tiers 1-2, to bot above`() {
+        // Find a seed where the tier-1 bot would take question 0, then
+        // submit the correct answer at exactly the bot's answer time on
+        // a fresh identical session: the player must win the tie.
+        var tied: FastestFingerVerdict? = null
+        for (seed in 1L..300L) {
+            val probe = session(seed = seed, tier = 1)
+            if (probe.botAnswerAtMs >= 9_000L) continue
+            probe.advanceTo(probe.botAnswerAtMs)
+            if (probe.answers.firstOrNull()?.outcome != FastestFingerOutcome.BOT) {
+                continue
+            }
+            val candidate = session(seed = seed, tier = 1)
+            assertTrue(candidate.tiesToPlayer)
+            tied = candidate.submit(
+                candidate.currentQuestion.answer, candidate.botAnswerAtMs,
+            )
+            break
+        }
+        assertTrue("expected a bot-correct tier-1 seed", tied != null)
+        assertEquals(FastestFingerSubmitOutcome.PLAYER_WON, tied!!.outcome)
+        assertTrue(tied.points > 0)
+        // Tier 3+ keeps ties-to-bot.
+        assertFalse(session(seed = 1L, tier = 3).tiesToPlayer)
+        assertFalse(session(seed = 1L, tier = 8).tiesToPlayer)
+    }
+
+    @Test
+    fun `easy difficulty caps question content at band 1`() {
+        val easy = FastestFingerSession(
+            rating = 2200, seed = 5L, botProfile = BotProfile.forTier(1),
+            difficulty = BoutDifficulty.EASY,
+        )
+        assertEquals(1150, easy.contentRating)
+        assertEquals(1, easy.currentQuestion.difficulty)
     }
 }

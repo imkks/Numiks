@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.blitz
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -195,14 +196,19 @@ class AbilityEngineTest {
     }
 
     @Test
-    fun `weak presets are weighted double in the auto mix`() {
-        val generator = AbilityGenerator(
-            1800, seed = 7L, weakPresets = setOf(AbilityPreset.HCF),
-        )
-        val questions = List(4000) { generator.next() }
+    fun `weak presets are weighted 1_25x in the auto mix`() {
+        // Many short sessions: one 4000-question generator exhausts the
+        // small presets' operand space and dedup skews the mix.
+        val questions = (0 until 160).flatMap { i ->
+            val generator = AbilityGenerator(
+                1800, seed = 7L + i, weakPresets = setOf(AbilityPreset.HCF),
+            )
+            List(25) { generator.next() }
+        }
         val hcfFraction = questions.count { it.preset == AbilityPreset.HCF } / 4000.0
-        // Baseline weight 10/100; doubled to 20/110 ≈ 18%.
-        assertTrue("HCF fraction $hcfFraction", hcfFraction > 0.15)
+        // Row 6: baseline weight 10/100; 1.25x -> 12.5/102.5 ≈ 12.2%
+        // (was double weight ≈ 18%).
+        assertTrue("HCF fraction $hcfFraction", hcfFraction in 0.105..0.14)
     }
 
     @Test
@@ -295,5 +301,53 @@ class AbilityEngineTest {
         val quiet = AbilitySession(rating = 1600, seed = 3L)
         quiet.finish(5000L)
         assertEquals(0, quiet.attemptedCount)
+    }
+
+    @Test
+    fun `advanced presets gated below band 3, easy gates at any rating`() {
+        // Row 6: PF/SOS/LCM weight 0 below band 3 in the auto mix.
+        for (rating in listOf(700, 1000, 1200, 1599)) {
+            val generator = AbilityGenerator(rating, seed = 11L)
+            val presets = List(600) { generator.next().preset }.toSet()
+            assertTrue(
+                "rating $rating served $presets",
+                presets.none { it in AbilityGenerator.ADVANCED_PRESETS },
+            )
+        }
+        // Band 3+ serves them again.
+        val band3 = AbilityGenerator(1600, seed = 11L)
+        val band3Presets = List(600) { band3.next().preset }.toSet()
+        assertTrue(band3Presets.containsAll(AbilityGenerator.ADVANCED_PRESETS))
+        // Easy content cap (1150, band 1) gates them even at high rating.
+        val easy = AbilityGenerator(
+            2600, seed = 11L,
+            difficulty = BoutDifficulty.EASY,
+        )
+        assertEquals(1150, easy.contentRating)
+        assertEquals(1, easy.difficultyBand)
+        val easyPresets = List(600) { easy.next().preset }.toSet()
+        assertTrue(easyPresets.none { it in AbilityGenerator.ADVANCED_PRESETS })
+        // Explicit preset requests (drills) are still honoured.
+        assertEquals(
+            AbilityPreset.PF,
+            AbilityGenerator(1000, seed = 1L).next(AbilityPreset.PF).preset,
+        )
+        // Weight table itself: gated presets omitted, weak scaled 1.25x.
+        val weights = AbilityGenerator.autoMixWeights(
+            band = 1, weakPresets = setOf(AbilityPreset.HCF),
+        )
+        assertTrue(weights.keys.none { it in AbilityGenerator.ADVANCED_PRESETS })
+        assertEquals(12.5, weights.getValue(AbilityPreset.HCF), 1e-9)
+    }
+
+    @Test
+    fun `ability bot pacing constants - solve scale and average par`() {
+        // Row 6: bot solve scale 1.45 -> 1.8.
+        assertEquals(1.8, BlitzScoring.ABILITY_BOT_SOLVE_SCALE, 1e-9)
+        // Row 9: bot par is the mix-weighted average preset par, between
+        // the cheapest (ADDSUB) and dearest served preset pars.
+        val botPar = AbilityPar.botParMsFor(1000)
+        assertTrue(botPar > AbilityPar.parMsFor(1000, AbilityPreset.ADDSUB))
+        assertTrue(botPar < AbilityPar.parMsFor(1000, AbilityPreset.HCF))
     }
 }

@@ -15,17 +15,19 @@ class SeedhiLadderTest {
     private val tomorrow: LocalDate = today.plusDays(1)
 
     @Test
-    fun `rotation cycles all five types and club finale is flip match`() {
+    fun `rotation is gentle first and club finale is queens`() {
+        // Row 12: Flip -> Sudoku -> Tango -> Zip -> Queens, repeated.
         val types = (1..10).map { SeedhiLadder.levelDef(it).type }
         assertEquals(
             listOf(
-                SeedhiPuzzleType.QUEENS, SeedhiPuzzleType.TANGO, SeedhiPuzzleType.ZIP,
-                SeedhiPuzzleType.SUDOKU_MINI, SeedhiPuzzleType.FLIP_MATCH,
-                SeedhiPuzzleType.QUEENS, SeedhiPuzzleType.TANGO, SeedhiPuzzleType.ZIP,
-                SeedhiPuzzleType.SUDOKU_MINI, SeedhiPuzzleType.FLIP_MATCH,
+                SeedhiPuzzleType.FLIP_MATCH, SeedhiPuzzleType.SUDOKU_MINI, SeedhiPuzzleType.TANGO,
+                SeedhiPuzzleType.ZIP, SeedhiPuzzleType.QUEENS,
+                SeedhiPuzzleType.FLIP_MATCH, SeedhiPuzzleType.SUDOKU_MINI, SeedhiPuzzleType.TANGO,
+                SeedhiPuzzleType.ZIP, SeedhiPuzzleType.QUEENS,
             ),
             types,
         )
+        assertEquals(SeedhiPuzzleType.FLIP_MATCH, SeedhiLadder.levelDef(11).type)
         assertTrue(SeedhiLadder.levelDef(10).isClubFinale)
         assertTrue(SeedhiLadder.levelDef(20).isClubFinale)
         assertFalse(SeedhiLadder.levelDef(11).isClubFinale)
@@ -37,27 +39,34 @@ class SeedhiLadderTest {
 
     @Test
     fun `grid sizes scale with club and cap`() {
-        // Queens 5 -> 8 across clubs 1..4, then capped.
-        assertEquals(5, SeedhiLadder.levelDef(1).gridSize)
-        assertEquals(6, SeedhiLadder.levelDef(11).gridSize)
-        assertEquals(7, SeedhiLadder.levelDef(21).gridSize)
-        assertEquals(8, SeedhiLadder.levelDef(31).gridSize)
-        assertEquals(8, SeedhiLadder.levelDef(101).gridSize)
-        // Tango stays even: 4, 6, 6, 8.
-        assertEquals(4, SeedhiLadder.levelDef(2).gridSize)
-        assertEquals(6, SeedhiLadder.levelDef(12).gridSize)
-        assertEquals(6, SeedhiLadder.levelDef(22).gridSize)
-        assertEquals(8, SeedhiLadder.levelDef(32).gridSize)
-        // Zip 5 -> 8; Sudoku-mini 4 -> 6.
-        assertEquals(5, SeedhiLadder.levelDef(3).gridSize)
+        // Queens (levels 5, 10, 15, ...): 4x4 Club 1 first half (row 13),
+        // 5x5 second half, then 6, 7, 8 capped.
+        assertEquals(4, SeedhiLadder.levelDef(5).gridSize)
+        assertEquals(5, SeedhiLadder.levelDef(10).gridSize)
+        assertEquals(6, SeedhiLadder.levelDef(15).gridSize)
+        assertEquals(7, SeedhiLadder.levelDef(25).gridSize)
+        assertEquals(8, SeedhiLadder.levelDef(35).gridSize)
+        assertEquals(8, SeedhiLadder.levelDef(105).gridSize)
+        // Tango (levels 3, 8, ...): 4x4 through Club 2, 6x6 Club 3, 8x8 Club 4+.
+        assertEquals(4, SeedhiLadder.levelDef(3).gridSize)
+        assertEquals(4, SeedhiLadder.levelDef(13).gridSize)
+        assertEquals(4, SeedhiLadder.levelDef(18).gridSize)
+        assertEquals(6, SeedhiLadder.levelDef(23).gridSize)
         assertEquals(8, SeedhiLadder.levelDef(33).gridSize)
+        // Zip (levels 4, 9, ...): 4x4 Club 1 first half, 5x5 second, 8 capped.
         assertEquals(4, SeedhiLadder.levelDef(4).gridSize)
-        assertEquals(6, SeedhiLadder.levelDef(14).gridSize)
+        assertEquals(5, SeedhiLadder.levelDef(9).gridSize)
+        assertEquals(8, SeedhiLadder.levelDef(34).gridSize)
+        // Sudoku Mini (levels 2, 7, 12, 17): 4x4 through Club 2 first half,
+        // 6x6 from Club 2 second half (row 14 stagger).
+        assertEquals(4, SeedhiLadder.levelDef(2).gridSize)
+        assertEquals(4, SeedhiLadder.levelDef(12).gridSize)
+        assertEquals(6, SeedhiLadder.levelDef(17).gridSize)
         // Flip Match pairs grow 6 -> 8 -> 10 -> 12 and grids stay even.
-        assertEquals(6, SeedhiLadder.levelDef(5).pairs)
-        assertEquals(8, SeedhiLadder.levelDef(15).pairs)
-        assertEquals(10, SeedhiLadder.levelDef(25).pairs)
-        assertEquals(12, SeedhiLadder.levelDef(35).pairs)
+        assertEquals(6, SeedhiLadder.levelDef(1).pairs)
+        assertEquals(8, SeedhiLadder.levelDef(11).pairs)
+        assertEquals(10, SeedhiLadder.levelDef(21).pairs)
+        assertEquals(12, SeedhiLadder.levelDef(31).pairs)
         for (level in 1..200) {
             val def = SeedhiLadder.levelDef(level)
             assertTrue(def.difficulty in 1..5)
@@ -71,14 +80,44 @@ class SeedhiLadderTest {
     }
 
     @Test
+    fun `puzzles per level shrink early clubs`() {
+        // Row 11: Clubs 1-2 -> 3, Clubs 3-4 -> 4, Club 5+ -> 5.
+        assertEquals(3, SeedhiLadder.puzzlesPerLevel(1))
+        assertEquals(3, SeedhiLadder.puzzlesPerLevel(2))
+        assertEquals(4, SeedhiLadder.puzzlesPerLevel(3))
+        assertEquals(4, SeedhiLadder.puzzlesPerLevel(4))
+        assertEquals(5, SeedhiLadder.puzzlesPerLevel(5))
+        assertEquals(5, SeedhiLadder.puzzlesPerLevel(9))
+        assertEquals(3, SeedhiLadder.levelDef(1).puzzles)
+        assertEquals(3, SeedhiLadder.levelDef(20).puzzles)
+        assertEquals(4, SeedhiLadder.levelDef(21).puzzles)
+        assertEquals(5, SeedhiLadder.levelDef(41).puzzles)
+        // Club 1 is 30 puzzles total, not 50.
+        assertEquals(30, (1..10).sumOf { SeedhiLadder.levelDef(it).puzzles })
+    }
+
+    @Test
+    fun `legacy puzzle index past new level length completes the level`() {
+        // Existing user mid-Club-1 at puzzleIdx 4 of the old 5: the next
+        // solve/skip completes the level instead of stranding progress.
+        val solved = SeedhiLadder.onSolve(SeedhiState(level = 1, puzzleIdx = 4), today)
+        assertTrue(solved.levelCompleted)
+        assertEquals(2, solved.state.level)
+        assertEquals(0, solved.state.puzzleIdx)
+        val skipped = SeedhiLadder.onSkip(SeedhiState(level = 3, puzzleIdx = 3), today, piesBalance = 0)
+        assertTrue(skipped.levelCompleted)
+        assertEquals(4, skipped.state.level)
+    }
+
+    @Test
     fun `seeds are deterministic and distinct per level and puzzle`() {
         assertEquals(SeedhiLadder.seedForLevel(7), SeedhiLadder.seedForLevel(7))
         assertEquals(SeedhiLadder.puzzleSeed(7, 3), SeedhiLadder.puzzleSeed(7, 3))
         val levelSeeds = (1..100).map { SeedhiLadder.seedForLevel(it) }
         assertEquals(100, levelSeeds.toSet().size)
-        val puzzleSeeds = (0 until SeedhiLadder.PUZZLES_PER_LEVEL)
+        val puzzleSeeds = (0 until SeedhiLadder.levelDef(7).puzzles)
             .map { SeedhiLadder.puzzleSeed(7, it) }
-        assertEquals(SeedhiLadder.PUZZLES_PER_LEVEL, puzzleSeeds.toSet().size)
+        assertEquals(SeedhiLadder.levelDef(7).puzzles, puzzleSeeds.toSet().size)
         assertNotEquals(SeedhiLadder.puzzleSeed(7, 0), SeedhiLadder.puzzleSeed(8, 0))
     }
 
@@ -86,20 +125,25 @@ class SeedhiLadderTest {
     fun `solve advances puzzle then level and pays combo XP`() {
         var state = SeedhiState()
         val xp = mutableListOf<Int>()
-        repeat(SeedhiLadder.PUZZLES_PER_LEVEL) { i ->
+        // Club 1 level = 3 puzzles (row 11).
+        repeat(3) { i ->
             val result = SeedhiLadder.onSolve(state, today)
             xp.add(result.xpAwarded)
             assertEquals(i + 1, result.comboAfter)
-            assertEquals(i == SeedhiLadder.PUZZLES_PER_LEVEL - 1, result.levelCompleted)
+            assertEquals(i == 2, result.levelCompleted)
             assertFalse(result.clubCompleted)
             assertEquals(0, result.piesAwarded)
             assertNull(result.piesKey)
             state = result.state
         }
-        // Streak 1,2 -> x1; 3,4 -> x2; 5 -> x3. Base 15 XP.
-        assertEquals(listOf(15, 15, 30, 30, 45), xp)
+        // Streak 1,2 -> x1; 3 -> x2. Base 15 XP.
+        assertEquals(listOf(15, 15, 30), xp)
         assertEquals(2, state.level)
         assertEquals(0, state.puzzleIdx)
+        assertEquals(3, state.combo)
+        // Two more solves reach the x3 step.
+        state = SeedhiLadder.onSolve(state, today).state
+        state = SeedhiLadder.onSolve(state, today).state
         assertEquals(5, state.combo)
         // Combo keeps paying x3 while the streak lives.
         val next = SeedhiLadder.onSolve(state, today)
@@ -127,7 +171,7 @@ class SeedhiLadderTest {
     fun `finishing club finale pays 75 pies once with stable key`() {
         val state = SeedhiState(
             level = 10,
-            puzzleIdx = SeedhiLadder.PUZZLES_PER_LEVEL - 1,
+            puzzleIdx = SeedhiLadder.levelDef(10).puzzles - 1,
             combo = 2,
             lastSolveDate = today.toString(),
         )
@@ -140,10 +184,10 @@ class SeedhiLadderTest {
         assertEquals(11, result.state.level)
         assertEquals(0, result.state.puzzleIdx)
         // XP key is per-puzzle and stable for ledger idempotency.
-        assertEquals("seedhi:xp:10:4", result.xpKey)
+        assertEquals("seedhi:xp:10:2", result.xpKey)
         // Mid-club level completion pays no Pies.
         val mid = SeedhiLadder.onSolve(
-            SeedhiState(level = 9, puzzleIdx = SeedhiLadder.PUZZLES_PER_LEVEL - 1),
+            SeedhiState(level = 9, puzzleIdx = SeedhiLadder.levelDef(9).puzzles - 1),
             today,
         )
         assertTrue(mid.levelCompleted)
@@ -152,24 +196,33 @@ class SeedhiLadderTest {
     }
 
     @Test
-    fun `first hint free then 20 pies, rejected when broke`() {
+    fun `club 1 gets two free hints then paid, rejected when broke`() {
         var state = SeedhiState()
+        assertEquals(2, SeedhiLadder.freeHintsPerPuzzle(1))
+        assertEquals(1, SeedhiLadder.freeHintsPerPuzzle(2))
         assertEquals(0, SeedhiLadder.nextHintCost(state))
         val free = SeedhiLadder.onHint(state, piesBalance = 0)
         assertTrue(free.accepted)
         assertTrue(free.freeHint)
         assertEquals(0, free.piesSpent)
         state = free.state
-        assertEquals(20, SeedhiLadder.nextHintCost(state))
+        // Second Club 1 hint is still free (row 20).
+        assertEquals(0, SeedhiLadder.nextHintCost(state))
+        state = SeedhiLadder.onHint(state, piesBalance = 0).state
         assertEquals(Economy.SEEDHI_HINT_COST_PIES, SeedhiLadder.nextHintCost(state))
+        // Outside Club 1 only the first hint is free.
+        assertEquals(
+            Economy.SEEDHI_HINT_COST_PIES,
+            SeedhiLadder.nextHintCost(SeedhiState(level = 11, hintsUsed = 1)),
+        )
 
-        val paid = SeedhiLadder.onHint(state, piesBalance = 20)
+        val paid = SeedhiLadder.onHint(state, piesBalance = Economy.SEEDHI_HINT_COST_PIES)
         assertTrue(paid.accepted)
         assertFalse(paid.freeHint)
-        assertEquals(20, paid.piesSpent)
-        assertEquals(2, paid.state.hintsUsed)
+        assertEquals(Economy.SEEDHI_HINT_COST_PIES, paid.piesSpent)
+        assertEquals(3, paid.state.hintsUsed)
 
-        val broke = SeedhiLadder.onHint(state, piesBalance = 19)
+        val broke = SeedhiLadder.onHint(state, piesBalance = Economy.SEEDHI_HINT_COST_PIES - 1)
         assertFalse(broke.accepted)
         assertEquals(state, broke.state)
         assertEquals(0, broke.piesSpent)
@@ -181,7 +234,7 @@ class SeedhiLadderTest {
     }
 
     @Test
-    fun `five free skips a day then 30 pies, counter rolls over`() {
+    fun `five free skips a day then paid, counter rolls over`() {
         var state = SeedhiState(combo = 3, lastSolveDate = today.toString())
         repeat(SeedhiLadder.FREE_SKIPS_PER_DAY) { i ->
             assertEquals(0, SeedhiLadder.nextSkipCost(state, today))
@@ -193,17 +246,17 @@ class SeedhiLadderTest {
             assertEquals(0, result.state.combo) // skip resets combo
             state = result.state
         }
-        // Sixth skip today costs 30 and is rejected without balance.
-        assertEquals(30, SeedhiLadder.nextSkipCost(state, today))
+        // Sixth skip today costs Pies and is rejected without balance.
         assertEquals(Economy.EXTRA_SKIP_COST_PIES, SeedhiLadder.nextSkipCost(state, today))
-        val broke = SeedhiLadder.onSkip(state, today, piesBalance = 29)
+        assertEquals(Economy.EXTRA_SKIP_COST_PIES, SeedhiLadder.nextSkipCost(state, today))
+        val broke = SeedhiLadder.onSkip(state, today, piesBalance = Economy.EXTRA_SKIP_COST_PIES - 1)
         assertFalse(broke.accepted)
         assertEquals(state, broke.state)
 
-        val paid = SeedhiLadder.onSkip(state, today, piesBalance = 30)
+        val paid = SeedhiLadder.onSkip(state, today, piesBalance = Economy.EXTRA_SKIP_COST_PIES)
         assertTrue(paid.accepted)
         assertFalse(paid.freeSkip)
-        assertEquals(30, paid.piesSpent)
+        assertEquals(Economy.EXTRA_SKIP_COST_PIES, paid.piesSpent)
         assertEquals(state, paid.previousState) // undo restores this
 
         // Tomorrow the free allowance is back.
@@ -222,7 +275,7 @@ class SeedhiLadderTest {
     fun `skip advances like solve without XP and can finish a club`() {
         val state = SeedhiState(
             level = 20,
-            puzzleIdx = SeedhiLadder.PUZZLES_PER_LEVEL - 1,
+            puzzleIdx = SeedhiLadder.levelDef(20).puzzles - 1,
             combo = 4,
             hintsUsed = 2,
             lastSolveDate = today.toString(),

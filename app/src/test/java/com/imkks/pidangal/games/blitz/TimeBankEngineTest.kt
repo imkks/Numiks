@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.blitz
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.games.bots.BotProfile
 import com.imkks.pidangal.games.sprint.SprintGenerator
 import org.junit.Assert.assertEquals
@@ -29,7 +30,7 @@ class TimeBankEngineTest {
     }
 
     @Test
-    fun `correct answer adds 3s, wrong removes 5s`() {
+    fun `correct answer adds 3s, wrong removes 3s for player`() {
         val session = TimeBankSession(rating = 1600, seed = 2L)
         val correct = session.submit(session.currentQuestion.answer, 5_000L)
         assertTrue(correct.accepted)
@@ -43,11 +44,12 @@ class TimeBankEngineTest {
         val wrong = session.submit(session.currentQuestion.answer + 1, 10_000L)
         assertTrue(wrong.accepted)
         assertFalse(wrong.correct)
-        assertEquals(18_000L, wrong.bankMsAfter) // 23s left - 5s
-        assertEquals(-5_000L, wrong.bankDeltaMs)
+        // Row 7: player wrong penalty is -3s (bot keeps -5s).
+        assertEquals(20_000L, wrong.bankMsAfter) // 23s left - 3s
+        assertEquals(-3_000L, wrong.bankDeltaMs)
         assertEquals(0, session.combo)
-        assertEquals(28_000L, session.deadlineMs())
-        assertEquals(18_000L, session.bankMs(10_000L))
+        assertEquals(30_000L, session.deadlineMs())
+        assertEquals(20_000L, session.bankMs(10_000L))
     }
 
     @Test
@@ -65,15 +67,15 @@ class TimeBankEngineTest {
     @Test
     fun `wrong answer that empties the bank busts immediately`() {
         val session = TimeBankSession(
-            rating = 1600, seed = 4L, startBankMs = 6_000L,
+            rating = 1600, seed = 4L, startBankMs = 4_500L,
         )
         val verdict = session.submit(session.currentQuestion.answer + 1, 2_000L)
-        // 4s left - 5s penalty: busts, delta is only the 4s that existed.
+        // 2.5s left - 3s penalty: busts, delta is only the 2.5s that existed.
         assertTrue(verdict.accepted)
         assertTrue(verdict.busted)
         assertTrue(verdict.finished)
         assertEquals(0L, verdict.bankMsAfter)
-        assertEquals(-4_000L, verdict.bankDeltaMs)
+        assertEquals(-2_500L, verdict.bankDeltaMs)
         assertTrue(session.isBusted)
         assertEquals(2_000L, session.result().survivedMs)
         assertEquals(1, session.attemptedCount)
@@ -130,16 +132,17 @@ class TimeBankEngineTest {
     }
 
     @Test
-    fun `questions come from sprint generator at harder mix, no repeats`() {
+    fun `questions come from sprint generator at content rating, no tax`() {
         val session = TimeBankSession(rating = 1000, seed = 8L)
-        // Generator rating is 1000 + 200 = 1200 -> difficulty band 2.
+        // Row 7: no hidden rating+200 tax; 1000 is band 1.
+        assertEquals(1000, session.contentRating)
         assertEquals(
-            2, SprintGenerator.difficultyBandFor(1200),
+            1, SprintGenerator.difficultyBandFor(1000),
         )
         val texts = mutableSetOf<String>()
         var atMs = 0L
         repeat(20) {
-            assertEquals(2, session.currentQuestion.difficulty)
+            assertEquals(1, session.currentQuestion.difficulty)
             texts.add(session.currentQuestion.text)
             atMs += 400L
             session.submit(session.currentQuestion.answer, atMs)
@@ -177,7 +180,7 @@ class TimeBankEngineTest {
                     (bankBeforeAnswer + TimeBankRules.CORRECT_BONUS_MS)
                         .coerceAtMost(TimeBankRules.MAX_BANK_MS)
                 } else {
-                    (bankBeforeAnswer - TimeBankRules.WRONG_PENALTY_MS)
+                    (bankBeforeAnswer - TimeBankRules.BOT_WRONG_PENALTY_MS)
                         .coerceAtLeast(0L)
                 }
                 assertEquals(expectedBank, event.bankMsAfter)
@@ -246,5 +249,33 @@ class TimeBankEngineTest {
         assertEquals(60_000L, capped!!.survivedMs)
         assertTrue(capped.finalBankMs > 0)
         assertTrue(capped.score > 0)
+    }
+
+    @Test
+    fun `easy starts with 45s bank, standard and hard with 30s`() {
+        val easy = TimeBankSession(
+            rating = 2000, seed = 1L, difficulty = BoutDifficulty.EASY,
+        )
+        assertEquals(45_000L, easy.bankMs(0L))
+        assertEquals(45_000L, easy.deadlineMs())
+        assertEquals(1150, easy.contentRating) // band-1 content cap
+        assertEquals(1, easy.currentQuestion.difficulty)
+        // Easy cap is 60s, so early correct answers still bank time.
+        val verdict = easy.submit(easy.currentQuestion.answer, 1_000L)
+        assertEquals(47_000L, verdict.bankMsAfter)
+        for (difficulty in listOf(BoutDifficulty.STANDARD, BoutDifficulty.HARD)) {
+            val session = TimeBankSession(
+                rating = 1000, seed = 1L, difficulty = difficulty,
+            )
+            assertEquals(30_000L, session.bankMs(0L))
+        }
+        // Hard lifts content +200 instead of shrinking the bank.
+        val hard = TimeBankSession(
+            rating = 1000, seed = 1L, difficulty = BoutDifficulty.HARD,
+        )
+        assertEquals(1200, hard.contentRating)
+        assertEquals(2, hard.currentQuestion.difficulty)
+        assertEquals(3_000L, TimeBankRules.PLAYER_WRONG_PENALTY_MS)
+        assertEquals(5_000L, TimeBankRules.BOT_WRONG_PENALTY_MS)
     }
 }

@@ -1,6 +1,7 @@
 package com.imkks.pidangal.games.sprint
 
 import com.imkks.pidangal.domain.Analysis
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.PresetSample
 import com.imkks.pidangal.domain.SolveClass
 import kotlin.math.roundToInt
@@ -79,7 +80,10 @@ object SprintScoring {
             else -> 1200L
         }
         val factor = when (preset) {
-            Preset.ADD -> 0.9
+            // Row 9 (par fairness): ADD was 0.9, so at equal solve time the
+            // bot (scored against the generous MIXED par) earned more on
+            // addition than the player. ADD now pars at the base rate.
+            Preset.ADD -> 1.0
             Preset.SUB -> 1.0
             Preset.MULT -> 1.15
             Preset.DIV -> 1.15
@@ -87,6 +91,26 @@ object SprintScoring {
         }
         val scaled = (base * factor / 50.0).roundToInt() * 50L
         return scaled.coerceAtLeast(500L)
+    }
+
+    /**
+     * Par the bot is scored against (row 9, par fairness): the weighted
+     * average of the player's own preset pars for the auto mix unlocked at
+     * [rating] — e.g. ~2,760 ms at rating 1200 (band 2), not the MIXED
+     * headline par of 3,250 ms. Callers scheduling a bot race (Root's
+     * Sprint bout, Time Bank) must pass this, via `SprintSession.parMs`
+     * where a session exists, so bot and player earn the same points for
+     * the same solve time on the same mix.
+     */
+    fun botParMsFor(rating: Int): Long {
+        val weights = SprintGenerator.presetWeightsForBand(
+            SprintGenerator.difficultyBandFor(rating),
+        )
+        val total = weights.sumOf { it.second }
+        val weighted = weights.sumOf { (preset, weight) ->
+            parMsFor(rating, preset) * weight
+        }
+        return ((weighted.toDouble() / total) / 50.0).roundToInt() * 50L
     }
 
     /** Speed multiplier for solving in [ms] against [parMs]; see class doc. */
@@ -140,7 +164,15 @@ object SprintScoring {
 class SprintGenerator(
     val rating: Int,
     seed: Long,
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
+    /**
+     * Rating actually fed to band/operand/par generation:
+     * [BoutDifficulty.contentRating] of [rating] (Easy caps at band 1,
+     * Hard lifts +200). Pass the player's raw difficulty rating here —
+     * do not pre-cap it, or Hard would lift twice.
+     */
+    val contentRating: Int = difficulty.contentRating(rating)
     private val random = Random(seed)
     private val seen = HashSet<String>()
 
@@ -149,7 +181,7 @@ class SprintGenerator(
         private set
 
     /** Difficulty band 1..5 for [rating]; see class doc. */
-    val difficultyBand: Int = difficultyBandFor(rating)
+    val difficultyBand: Int = difficultyBandFor(contentRating)
 
     /**
      * Next question. With [preset] null the category is drawn from the
@@ -174,16 +206,7 @@ class SprintGenerator(
     }
 
     private fun drawPreset(): Preset {
-        val weights = when (difficultyBand) {
-            1 -> listOf(Preset.ADD to 50, Preset.SUB to 50)
-            2 -> listOf(Preset.ADD to 30, Preset.SUB to 30, Preset.MULT to 40)
-            3 -> listOf(Preset.ADD to 25, Preset.SUB to 25, Preset.MULT to 25, Preset.DIV to 25)
-            4 -> listOf(Preset.ADD to 25, Preset.SUB to 25, Preset.MULT to 25, Preset.DIV to 25)
-            else -> listOf(
-                Preset.ADD to 18, Preset.SUB to 18, Preset.MULT to 22,
-                Preset.DIV to 18, Preset.MIXED to 24,
-            )
-        }
+        val weights = presetWeightsForBand(difficultyBand)
         var roll = random.nextInt(weights.sumOf { it.second })
         for ((preset, weight) in weights) {
             if (roll < weight) return preset
@@ -322,7 +345,7 @@ class SprintGenerator(
             text = "${operands[0]} ${ops[0].symbol} ${operands[1]} ${ops[1].symbol} ${operands[2]}",
             answer = answer,
             preset = Preset.MIXED,
-            parMs = SprintScoring.parMsFor(rating, Preset.MIXED),
+            parMs = SprintScoring.parMsFor(contentRating, Preset.MIXED),
             difficulty = difficultyBand,
             operands = operands.toList(),
             ops = ops,
@@ -334,7 +357,7 @@ class SprintGenerator(
             text = "$a ${op.symbol} $b",
             answer = answer,
             preset = preset,
-            parMs = SprintScoring.parMsFor(rating, preset),
+            parMs = SprintScoring.parMsFor(contentRating, preset),
             difficulty = difficultyBand,
             operands = listOf(a, b),
             ops = listOf(op),
@@ -352,6 +375,20 @@ class SprintGenerator(
 
     companion object {
         private const val MAX_DEDUP_ATTEMPTS = 50
+
+        /** Auto-mix preset weights for [band]; shared with bot par (row 9). */
+        fun presetWeightsForBand(band: Int): List<Pair<Preset, Int>> = when (band) {
+            1 -> listOf(Preset.ADD to 50, Preset.SUB to 50)
+            2 -> listOf(Preset.ADD to 30, Preset.SUB to 30, Preset.MULT to 40)
+            3, 4 -> listOf(
+                Preset.ADD to 25, Preset.SUB to 25,
+                Preset.MULT to 25, Preset.DIV to 25,
+            )
+            else -> listOf(
+                Preset.ADD to 18, Preset.SUB to 18, Preset.MULT to 22,
+                Preset.DIV to 18, Preset.MIXED to 24,
+            )
+        }
 
         /** Difficulty band 1..5 for [rating]; see [SprintGenerator] doc table. */
         fun difficultyBandFor(rating: Int): Int = when {
@@ -424,8 +461,12 @@ class SprintSession(
     val rating: Int,
     seed: Long,
     val durationMs: Long = DEFAULT_DURATION_MS,
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
-    private val generator = SprintGenerator(rating, seed)
+    private val generator = SprintGenerator(rating, seed, difficulty)
+
+    /** Content rating after [difficulty] (see [SprintGenerator.contentRating]). */
+    val contentRating: Int get() = generator.contentRating
     private val records = mutableListOf<AnswerRecord>()
     private var questionShownAtMs: Long = 0L
     private var currentAnswered: Boolean = false
@@ -452,8 +493,12 @@ class SprintSession(
     val correctCount: Int get() = records.count { it.correct }
     val attemptedCount: Int get() = records.size
 
-    /** Headline par at this rating — pass to bot scheduling for a fair race. */
-    val parMs: Long get() = SprintScoring.parMsFor(rating)
+    /**
+     * Bot-race par: the player's average preset par at the content rating
+     * ([SprintScoring.botParMsFor], row 9) — pass to bot scheduling so the
+     * bot is scored on the same pars the player is.
+     */
+    val parMs: Long get() = SprintScoring.botParMsFor(contentRating)
 
     fun remainingMs(atMs: Long): Long = (durationMs - atMs).coerceAtLeast(0L)
 

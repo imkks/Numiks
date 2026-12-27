@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.sprint
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.SolveClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -352,6 +353,41 @@ class SprintEngineTest {
         assertEquals(0L, session.remainingMs(90_000))
         assertFalse(session.isExpired(59_999))
         assertTrue(session.isExpired(60_000))
-        assertEquals(SprintScoring.parMsFor(1500), session.parMs)
+        assertEquals(SprintScoring.botParMsFor(1500), session.parMs)
+    }
+
+    @Test
+    fun `par fairness - ADD factor 1_0 and bot par is average preset par`() {
+        // Row 9: ADD no longer pars tighter than SUB.
+        assertEquals(
+            SprintScoring.parMsFor(1200, Preset.SUB),
+            SprintScoring.parMsFor(1200, Preset.ADD),
+        )
+        // Band 2 at 1200: ADD/SUB 2600, MULT 3000, weights 30/30/40
+        // -> 2760 -> rounded to nearest 50 = 2750, well under the old
+        // MIXED headline par the bot used to be scored against.
+        assertEquals(2750L, SprintScoring.botParMsFor(1200))
+        assertTrue(
+            SprintScoring.botParMsFor(1200) < SprintScoring.parMsFor(1200),
+        )
+        // Band 1: only ADD/SUB at base par.
+        assertEquals(2800L, SprintScoring.botParMsFor(1000))
+    }
+
+    @Test
+    fun `easy difficulty caps content at band 1, hard lifts it`() {
+        val easy = SprintSession(
+            rating = 2000, seed = 3L,
+            difficulty = BoutDifficulty.EASY,
+        )
+        assertEquals(1150, easy.contentRating)
+        assertEquals(1, easy.currentQuestion.difficulty)
+        assertEquals(SprintScoring.botParMsFor(1150), easy.parMs)
+        val hard = SprintGenerator(
+            1000, seed = 3L,
+            difficulty = BoutDifficulty.HARD,
+        )
+        assertEquals(1200, hard.contentRating)
+        assertEquals(2, hard.difficultyBand)
     }
 }

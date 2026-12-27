@@ -1,5 +1,6 @@
 package com.imkks.pidangal.games.puzzle
 
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.games.bots.BotProfile
 import java.util.PriorityQueue
 import kotlin.random.Random
@@ -72,6 +73,26 @@ object HexEngine {
 
     /** Standard board sizes; the engine itself accepts 3..13. */
     val STANDARD_SIZES = listOf(7, 9, 11)
+
+    /**
+     * Arena board size for a bot [tier] and bout [difficulty] (row 10):
+     * tier 1 plays 5×5 (was 7×7 — a big first board for an unfamiliar
+     * game), Easy stays 5×5 through tier 3, Standard grows 7→9→11, and
+     * Hard steps one size up where the UI still fits it (tier 1 → 7×7,
+     * tiers 4–6 → 11×11; tiers 7–8 already play 11×11).
+     */
+    fun boardSizeForTier(
+        tier: Int,
+        difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
+    ): Int = when {
+        difficulty == BoutDifficulty.EASY && tier <= 3 -> 5
+        difficulty == BoutDifficulty.HARD && tier <= 1 -> 7
+        difficulty == BoutDifficulty.HARD && tier in 4..6 -> 11
+        tier <= 1 -> 5
+        tier <= 3 -> 7
+        tier <= 6 -> 9
+        else -> 11
+    }
 
     fun newGame(size: Int = 9): HexState {
         require(size in 3..13) { "Hex size must be 3..13" }

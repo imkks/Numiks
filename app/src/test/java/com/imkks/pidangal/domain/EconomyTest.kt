@@ -26,6 +26,50 @@ class EconomyTest {
     }
 
     @Test
+    fun `loss and draw pay a little, help prices are beginner-affordable`() {
+        // Difficulty report rows 18/20/21.
+        assertEquals(4, Economy.LOSS_PIES)
+        assertEquals(6, Economy.DRAW_PIES)
+        assertTrue(Economy.LOSS_PIES < Economy.winPies(1)) // winning still pays more
+        assertEquals(10, Economy.SEEDHI_HINT_COST_PIES)
+        assertEquals(20, Economy.EXTRA_SKIP_COST_PIES)
+        assertEquals(100, Economy.STREAK_SHIELD_COST_PIES)
+        assertEquals(2, Economy.SEEDHI_CLUB1_SOLVE_PIES)
+        assertEquals(5, Economy.DRILL_SET_PIES)
+        assertEquals(15, Economy.DRILL_DAILY_PIES_CAP)
+        assertEquals(0, Economy.DRILL_DAILY_PIES_CAP % Economy.DRILL_SET_PIES)
+    }
+
+    @Test
+    fun `streak repair cost scales with the streak being restored`() {
+        assertEquals(50, Economy.streakRepairCost(0))
+        assertEquals(50, Economy.streakRepairCost(1))
+        assertEquals(50, Economy.streakRepairCost(7))
+        assertEquals(100, Economy.streakRepairCost(8))
+        assertEquals(100, Economy.streakRepairCost(14))
+        assertEquals(150, Economy.streakRepairCost(15))
+        assertEquals(150, Economy.streakRepairCost(30))
+        assertEquals(200, Economy.streakRepairCost(31))
+        assertEquals(200, Economy.streakRepairCost(365))
+        // Legacy constant remains the cap.
+        assertEquals(Economy.STREAK_REPAIR_COST_PIES, Economy.streakRepairCost(10_000))
+        // Monotonic non-decreasing.
+        val costs = (0..400).map { Economy.streakRepairCost(it) }
+        assertEquals(costs.sorted(), costs)
+    }
+
+    @Test
+    fun `seedhi club1 and drill award keys are stable`() {
+        val date = LocalDate.of(2026, 12, 27)
+        assertEquals("seedhi:club1:L3:P2", Economy.seedhiClub1SolveKey("L3:P2"))
+        assertEquals("drill:2026-12-27:set:abc", Economy.drillSetKey(date, "abc"))
+        assertTrue(Economy.drillSetKey(date, "a") != Economy.drillSetKey(date, "b"))
+        assertTrue(
+            Economy.drillSetKey(date, "a") != Economy.drillSetKey(date.plusDays(1), "a"),
+        )
+    }
+
+    @Test
     fun `xp for bout is score over 10 rounded plus win bonus`() {
         assertEquals(0, Economy.xpForBout(0, win = false))
         assertEquals(20, Economy.xpForBout(0, win = true))

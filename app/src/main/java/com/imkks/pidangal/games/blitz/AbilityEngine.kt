@@ -1,6 +1,7 @@
 package com.imkks.pidangal.games.blitz
 
 import com.imkks.pidangal.domain.Analysis
+import com.imkks.pidangal.domain.BoutDifficulty
 import com.imkks.pidangal.domain.PresetSample
 import com.imkks.pidangal.domain.SolveClass
 import com.imkks.pidangal.games.sprint.SprintGenerator
@@ -92,20 +93,42 @@ object AbilityPar {
         val scaled = (headline * factor / 50.0).roundToInt() * 50L
         return scaled.coerceAtLeast(800L)
     }
+
+    /**
+     * Par the Ability bot is scored against (row 9 fairness, as in
+     * Sprint): weighted average of the player's preset pars over the
+     * auto mix served at [rating]'s band (gated presets excluded below
+     * band 3, weak-preset weighting ignored). Pass the content rating.
+     */
+    fun botParMsFor(rating: Int): Long {
+        val weights = AbilityGenerator.autoMixWeights(
+            SprintGenerator.difficultyBandFor(rating), emptySet(),
+        )
+        val total = weights.values.sum()
+        val weighted = weights.entries.sumOf { (preset, weight) ->
+            parMsFor(rating, preset) * weight
+        }
+        return ((weighted / total) / 50.0).roundToInt() * 50L
+    }
 }
 
 /**
  * Seeded Ability question generator. Difficulty is a function of player
  * [rating] using Sprint's 1..5 bands ([SprintGenerator.difficultyBandFor])
  * so every game scales on the same ladder; operand ranges per preset grow
- * with the band. All ten presets are in the auto mix at every band —
- * Ability is the preset game, so a low-rated player still meets HCF/LCM,
- * just with small numbers.
+ * with the band. Seven presets are in the auto mix below band 3; all
+ * ten from band 3 up (row 6 gating, below).
  *
  * The auto mix is weighted toward arithmetic (ADDSUB/MULT/DIV ≈ 40%) with
  * the logic presets sharing the rest. Presets in [weakPresets] (from
  * Insights' weakest-preset detection, plan §4.2 "preset-mix weighted to
- * weak presets") get double weight.
+ * weak presets") get [WEAK_PRESET_MULTIPLIER]× weight (row 6: was 2× —
+ * force-feeding a beginner their worst preset at double rate was part of
+ * the difficulty wall).
+ *
+ * Row 6 gating: PF / SOS / LCM have weight 0 below band 3 in the auto
+ * mix (band from the content rating, so Easy's band-1 cap gates them at
+ * any rating). An explicit [next] preset is still honoured for drills.
  *
  * Construction guarantees (all verified in tests):
  * - DIV is exact; ROOT radicands are perfect powers; MOD remainders are
@@ -126,7 +149,15 @@ class AbilityGenerator(
     val rating: Int,
     seed: Long,
     val weakPresets: Set<AbilityPreset> = emptySet(),
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
+    /**
+     * Rating fed to band/operand/par generation:
+     * [BoutDifficulty.contentRating] of [rating] (Easy caps at band 1 —
+     * which also gates PF/SOS/LCM — Hard lifts +200). Pass the raw
+     * difficulty rating; do not pre-cap it.
+     */
+    val contentRating: Int = difficulty.contentRating(rating)
     private val random = Random(seed)
     private val seen = HashSet<String>()
 
@@ -135,7 +166,7 @@ class AbilityGenerator(
         private set
 
     /** Difficulty band 1..5 for [rating]; same bands as Sprint. */
-    val difficultyBand: Int = SprintGenerator.difficultyBandFor(rating)
+    val difficultyBand: Int = SprintGenerator.difficultyBandFor(contentRating)
 
     /**
      * Next question. With [preset] null the category is drawn from the
@@ -160,27 +191,13 @@ class AbilityGenerator(
     }
 
     private fun drawPreset(): AbilityPreset {
-        val baseWeights = listOf(
-            AbilityPreset.ADDSUB to 14,
-            AbilityPreset.MULT to 14,
-            AbilityPreset.DIV to 12,
-            AbilityPreset.HCF to 10,
-            AbilityPreset.LCM to 10,
-            AbilityPreset.ROOT to 10,
-            AbilityPreset.EXPO to 8,
-            AbilityPreset.SOS to 8,
-            AbilityPreset.PF to 7,
-            AbilityPreset.MOD to 7,
-        )
-        val weights = baseWeights.map { (preset, weight) ->
-            preset to if (preset in weakPresets) weight * 2 else weight
-        }
-        var roll = random.nextInt(weights.sumOf { it.second })
+        val weights = autoMixWeights(difficultyBand, weakPresets)
+        var roll = random.nextDouble() * weights.values.sum()
         for ((preset, weight) in weights) {
             if (roll < weight) return preset
             roll -= weight
         }
-        return weights.last().first
+        return weights.keys.last()
     }
 
     private fun generate(preset: AbilityPreset): AbilityQuestion = when (preset) {
@@ -470,7 +487,7 @@ class AbilityGenerator(
         text = text,
         answer = answer,
         preset = preset,
-        parMs = AbilityPar.parMsFor(rating, preset),
+        parMs = AbilityPar.parMsFor(contentRating, preset),
         difficulty = difficultyBand,
         operands = operands,
         operator = operator,
@@ -493,6 +510,51 @@ class AbilityGenerator(
     companion object {
         private const val MAX_DEDUP_ATTEMPTS = 80
         private const val MAX_CONSTRUCTION_ATTEMPTS = 100
+
+        /** Weak-preset auto-mix multiplier (row 6: 2.0 → 1.25). */
+        const val WEAK_PRESET_MULTIPLIER = 1.25
+
+        /** First band whose auto mix includes PF / SOS / LCM (row 6). */
+        const val ADVANCED_PRESET_MIN_BAND = 3
+
+        /** Presets gated out of the auto mix below [ADVANCED_PRESET_MIN_BAND]. */
+        val ADVANCED_PRESETS: Set<AbilityPreset> = setOf(
+            AbilityPreset.PF, AbilityPreset.SOS, AbilityPreset.LCM,
+        )
+
+        /**
+         * Auto-mix weights at [band]: base weights, advanced presets
+         * zeroed below band 3 (row 6), weak presets scaled by
+         * [WEAK_PRESET_MULTIPLIER]. Zero-weight presets are omitted.
+         */
+        fun autoMixWeights(
+            band: Int,
+            weakPresets: Set<AbilityPreset>,
+        ): Map<AbilityPreset, Double> {
+            val baseWeights = listOf(
+                AbilityPreset.ADDSUB to 14.0,
+                AbilityPreset.MULT to 14.0,
+                AbilityPreset.DIV to 12.0,
+                AbilityPreset.HCF to 10.0,
+                AbilityPreset.LCM to 10.0,
+                AbilityPreset.ROOT to 10.0,
+                AbilityPreset.EXPO to 8.0,
+                AbilityPreset.SOS to 8.0,
+                AbilityPreset.PF to 7.0,
+                AbilityPreset.MOD to 7.0,
+            )
+            return baseWeights.mapNotNull { (preset, weight) ->
+                if (band < ADVANCED_PRESET_MIN_BAND && preset in ADVANCED_PRESETS) {
+                    null
+                } else {
+                    preset to if (preset in weakPresets) {
+                        weight * WEAK_PRESET_MULTIPLIER
+                    } else {
+                        weight
+                    }
+                }
+            }.toMap()
+        }
 
         /** Greatest common divisor (Euclid); both inputs positive here. */
         fun gcd(a: Int, b: Int): Int {
@@ -575,8 +637,12 @@ class AbilitySession(
     seed: Long,
     val durationMs: Long = DEFAULT_DURATION_MS,
     weakPresets: Set<AbilityPreset> = emptySet(),
+    val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
 ) {
-    private val generator = AbilityGenerator(rating, seed, weakPresets)
+    private val generator = AbilityGenerator(rating, seed, weakPresets, difficulty)
+
+    /** Content rating after [difficulty] (see [AbilityGenerator.contentRating]). */
+    val contentRating: Int get() = generator.contentRating
     private val records = mutableListOf<AbilityAnswerRecord>()
     private var questionShownAtMs: Long = 0L
     private var currentAnswered: Boolean = false

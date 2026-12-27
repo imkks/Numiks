@@ -8,7 +8,8 @@ import com.imkks.pidangal.domain.SolveClass
 /**
  * Akhada Drills session model + weak-family insights (plan §4.5, §4.9).
  *
- * A session is either count-based ("20 questions") or timed ("2 minutes");
+ * A session is either count-based ("10 questions" by default — row 21:
+ * a short warm-up set, not a 20-question commitment) or timed ("2 minutes");
  * the clock is injected as milliseconds since session start, exactly like
  * [com.imkks.pidangal.games.sprint.SprintSession]. Wrong answers never
  * lock input — the next question is served immediately.
@@ -34,7 +35,7 @@ data class DrillConfig(
     val seed: Long = 0L,
 ) {
     companion object {
-        const val DEFAULT_QUESTION_COUNT = 20
+        const val DEFAULT_QUESTION_COUNT = 10
         const val DEFAULT_DURATION_MS = 120_000L
     }
 }

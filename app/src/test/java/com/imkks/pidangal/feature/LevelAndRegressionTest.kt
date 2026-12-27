@@ -44,26 +44,35 @@ class LevelAndRegressionTest {
 
     @Test
     fun `seedhi levels scale difficulty across clubs 1 to 5 and intra-club halves`() {
-        // Sudoku Mini: Club 1 is 4x4, Club 2+ is 6x6, difficulty scales EASY -> EXPERT.
-        val l4 = SeedhiLadder.levelDef(4)
-        val l9 = SeedhiLadder.levelDef(9)
-        val l14 = SeedhiLadder.levelDef(14)
-        val l24 = SeedhiLadder.levelDef(24)
-        val l34 = SeedhiLadder.levelDef(34)
-        val l44 = SeedhiLadder.levelDef(44)
-        assertEquals(SudokuSize.FOUR, l4.sudokuSize())
-        assertEquals(SudokuSize.FOUR, l9.sudokuSize())
-        assertEquals(SudokuSize.SIX, l14.sudokuSize())
-        assertEquals(SudokuDifficulty.EASY, l4.sudokuDifficulty())
-        assertEquals(SudokuDifficulty.MEDIUM, l9.sudokuDifficulty())
-        assertEquals(SudokuDifficulty.MEDIUM, l24.sudokuDifficulty())
-        assertEquals(SudokuDifficulty.HARD, l34.sudokuDifficulty())
-        assertEquals(SudokuDifficulty.EXPERT, l44.sudokuDifficulty())
+        // Sudoku Mini levels are 2, 7, 12, 17, 22, ... (gentle-first rotation).
+        // Row 14 stagger: 4x4 through Club 2 first half (Hard givens),
+        // 6x6 Easy from Club 2 second half, then Med/Hard/Expert.
+        val l2 = SeedhiLadder.levelDef(2)
+        val l7 = SeedhiLadder.levelDef(7)
+        val l12 = SeedhiLadder.levelDef(12)
+        val l17 = SeedhiLadder.levelDef(17)
+        val l22 = SeedhiLadder.levelDef(22)
+        val l32 = SeedhiLadder.levelDef(32)
+        val l42 = SeedhiLadder.levelDef(42)
+        assertEquals(SudokuSize.FOUR, l2.sudokuSize())
+        assertEquals(SudokuSize.FOUR, l12.sudokuSize())
+        assertEquals(SudokuSize.SIX, l17.sudokuSize())
+        assertEquals(SudokuDifficulty.EASY, l2.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.MEDIUM, l7.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.HARD, l12.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.EASY, l17.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.MEDIUM, l22.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.HARD, l32.sudokuDifficulty())
+        assertEquals(SudokuDifficulty.EXPERT, l42.sudokuDifficulty())
 
-        // Tango targets tighten between Club 2 (6x6) and Club 3 (6x6), and Club 4 vs 5 (8x8).
-        val (c2, g2) = TangoGenerator.targetsFor(6, difficulty = 2, secondHalf = false)
+        // Tango exact targets (rows 13-14): Club 1 6/5 then 5/5, Club 2
+        // still 4x4 at 5/4 then 4/4, Club 3 opens 6x6 at 10/6.
+        assertEquals(6 to 5, TangoGenerator.targetsFor(4, difficulty = 1, secondHalf = false))
+        assertEquals(5 to 5, TangoGenerator.targetsFor(4, difficulty = 1, secondHalf = true))
+        assertEquals(5 to 4, TangoGenerator.targetsFor(4, difficulty = 2, secondHalf = false))
+        assertEquals(4 to 4, TangoGenerator.targetsFor(4, difficulty = 2, secondHalf = true))
+        assertEquals(10 to 6, TangoGenerator.targetsFor(6, difficulty = 3, secondHalf = false))
         val (c3, g3) = TangoGenerator.targetsFor(6, difficulty = 3, secondHalf = false)
-        assertTrue("Club 3 6x6 should have fewer clues than Club 2", c3 < c2 && g3 < g2)
         val (c4, g4) = TangoGenerator.targetsFor(8, difficulty = 4, secondHalf = false)
         val (c5, g5) = TangoGenerator.targetsFor(8, difficulty = 5, secondHalf = false)
         assertTrue("Club 5 8x8 should have fewer clues than Club 4", c5 < c4 && g5 < g4)
@@ -75,7 +84,7 @@ class LevelAndRegressionTest {
         assertTrue(ZipGenerator.waypointsFor(6, 2, true) < ZipGenerator.waypointsFor(6, 2, false))
 
         // Flip Match mismatch delay tightens monotonically across clubs.
-        assertTrue(SeedhiLadder.levelDef(45).flipMismatchDelayMs() < SeedhiLadder.levelDef(5).flipMismatchDelayMs())
+        assertTrue(SeedhiLadder.levelDef(41).flipMismatchDelayMs() < SeedhiLadder.levelDef(1).flipMismatchDelayMs())
     }
 
     @Test
@@ -86,8 +95,10 @@ class LevelAndRegressionTest {
         assertEquals(10, memLevels.last())
         assertEquals(memLevels.sorted(), memLevels)
 
-        // Sudoku spans 6x6 EASY..HARD and 9x9 EASY..EXPERT.
-        assertEquals(SudokuSize.SIX to SudokuDifficulty.EASY, sudokuShapeForRating(1100))
+        // Sudoku: 4x4 below 1400 (row 10), then 6x6, then 9x9.
+        assertEquals(SudokuSize.FOUR to SudokuDifficulty.EASY, sudokuShapeForRating(1100))
+        assertEquals(SudokuSize.FOUR to SudokuDifficulty.MEDIUM, sudokuShapeForRating(1300))
+        assertEquals(SudokuSize.SIX to SudokuDifficulty.MEDIUM, sudokuShapeForRating(1500))
         assertEquals(SudokuSize.SIX to SudokuDifficulty.HARD, sudokuShapeForRating(1700))
         assertEquals(SudokuSize.NINE to SudokuDifficulty.EASY, sudokuShapeForRating(1900))
         assertEquals(SudokuSize.NINE to SudokuDifficulty.EXPERT, sudokuShapeForRating(3100))
@@ -112,18 +123,49 @@ class LevelAndRegressionTest {
             durationMs = 90_000,
             parMs = par,
             basePoints = BlitzScoring.ABILITY_BASE_POINTS,
-            solveScale = 1.45,
+            solveScale = BlitzScoring.ABILITY_BOT_SOLVE_SCALE,
         )
         assertTrue("Ability bot should answer fewer questions than Sprint bot", abilityEvents.size < sprintEvents.size)
         assertTrue(abilityEvents.any { it.points > 0 })
     }
 
     @Test
-    fun `placement tier escalates with wins and clamps to 1-8`() {
-        assertEquals(2, placementTierForWins(1200, 0))
-        assertEquals(3, placementTierForWins(1200, 1))
-        assertEquals(4, placementTierForWins(1200, 2))
-        assertEquals(8, placementTierForWins(3200, 4))
+    fun `placement starts vs tier 1, wins step up and losses relieve`() {
+        // Row 2: game 1 vs Chotu; 2W-then-losses faces 1,2,3,2,1.
+        assertEquals(1, com.imkks.pidangal.domain.placementTier(0, 0))
+        assertEquals(2, com.imkks.pidangal.domain.placementTier(1, 0))
+        assertEquals(3, com.imkks.pidangal.domain.placementTier(2, 0))
+        assertEquals(2, com.imkks.pidangal.domain.placementTier(2, 1))
+        assertEquals(1, com.imkks.pidangal.domain.placementTier(2, 2))
+        assertEquals(1, com.imkks.pidangal.domain.placementTier(0, 4))
+        assertEquals(8, com.imkks.pidangal.domain.placementTier(9, 0))
+    }
+
+    @Test
+    fun `default bout tier applies warm-up and difficulty offset`() {
+        // New player at 1000: recommended Munna (2), warm-up steps to
+        // Chotu (1); Easy offsets further but floors at 1; Hard ignores
+        // warm-up and steps up from the recommendation.
+        assertEquals(
+            1,
+            defaultBoutTier(1000, 0, 0, com.imkks.pidangal.domain.BoutDifficulty.STANDARD),
+        )
+        assertEquals(
+            1,
+            defaultBoutTier(1000, 0, 0, com.imkks.pidangal.domain.BoutDifficulty.EASY),
+        )
+        assertEquals(
+            3,
+            defaultBoutTier(1000, 0, 0, com.imkks.pidangal.domain.BoutDifficulty.HARD),
+        )
+        assertTrue(
+            isWarmUpOpponent(1000, 0, 0, com.imkks.pidangal.domain.BoutDifficulty.STANDARD),
+        )
+        // Established winning player: no warm-up step-down.
+        assertEquals(
+            false,
+            isWarmUpOpponent(1400, 40, 24, com.imkks.pidangal.domain.BoutDifficulty.STANDARD),
+        )
     }
 
     @Test
