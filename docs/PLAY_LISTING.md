@@ -1,12 +1,14 @@
-# Pi Dangal — Google Play Listing Draft
+# Pi Dangal — Play listing, updated for v1.4.2
 
-> Draft for Play Console. Review every line against the shipped build before
-> submitting. Nothing here claims users, ratings, downloads, or results the
-> app has not earned — keep it that way when editing.
->
-> App: Pi Dangal · package `com.imkks.pidangal` · version 1.0.0 ·
-> offline Kotlin brain-games app, Midnight Arena design.
-> Tagline: "Dimaag ka dangal. Roz ka akhada."
+Prepared 2026-12-28 morning, after v1.4.2 (versionCode 9) was pushed to
+imkks/Numiks main `09a1c5f`. This supersedes the v1.2.0 pack from last
+evening: that copy and its feature graphic said "12 offline games", but
+the shipped app now opens one Games index with all 18 entries
+(12 Arena + 5 Seedhi + Akhada Drills), solo practice for every game, and
+a visual how-to-play. Counts and names below were checked against the
+shipped code (`ALL_GAMES` in Root.kt, GamesAccessTest: 18 entries,
+exactly once). Nothing pushed; this replaces the repo draft only when
+you say so.
 
 ## App title (max 30 characters)
 
@@ -14,180 +16,100 @@
 Pi Dangal: Brain Games
 ```
 
-**22 / 30 characters** (verified).
-
 ## Short description (max 80 characters)
 
 ```
-Dimaag ka dangal. 12 offline brain games vs bots — no ads, no account.
+Dimaag ka dangal. 18 offline brain games. Beat the rival. No ads.
 ```
 
-**70 / 80 characters** (verified; the em dash counts as one character).
-
 ## Full description (max 4,000 characters)
-
-Paste the block below into Play Console. It is written to stay well under
-the 4,000-character limit; confirm the live counter in Console after pasting.
 
 ```
 Dimaag ka dangal. Roz ka akhada. 🥧
 
-Pi Dangal is an offline brain-games arena where you wrestle Dangal Bots —
-on-device opponents that get tougher as your rating climbs. No account, no
-ads, no paywall, no internet needed. Bas phone uthao, akhade mein utro.
+One rival. One minute. Beat the score.
 
-⚔️ 12 SOLO GAMES, ONE ARENA
-Speed, logic, memory and number games in one place — timed sprints, puzzle
-races and recall challenges, each played against a bot matched to your
-level. Pick your opponent tier, from easy warm-up bouts to full dangal.
+Pi Dangal is 18 offline brain games against the computer — speed,
+memory, logic and number bouts in a midnight akhada. No account.
+No ads. No internet. Bas khelo.
 
-🪜 PI SEEDHI — THE DAILY LADDER
-Climb a fresh ladder of bite-size puzzles. Clear a rung, earn combo XP,
-and see how high today's seedhi takes you. Stuck? Use a hint or skip —
-the climb continues.
+⚔️ BEAT THE RIVAL
+Chotu first. Then Munna, Sheru, Bheem… eight rivals, each harder
+than the last. Win, unlock the next. Lose close? Rematch.
 
-🏋️ AKHADA DRILLS
-Short, focused training drills to sharpen specific skills between bouts.
-Roz ki practice, bina pressure ke.
+🍃 EASY. ⚖️ STANDARD. 🔥 HARD.
+New here? Start Easy — gentler rival, smaller boards, no rating
+lost on a defeat. Feeling sharp? Hard pays more Pies.
 
-🔥 STREAKS, QUESTS, PIES & RATING
-- Daily streaks with shields, so one missed day doesn't end the run
-- Daily quests that reward showing up and playing well
-- Pies and XP earned from real results — no purchases, ever
-- A rating that moves with your wins and losses against bot tiers
-- Badges and progress insights computed from your own play history
+🎮 ALL 18 GAMES, ALL OPEN
+Sprint, Ability, Time Bank, Fastest Finger, Flash Anzan, CrossMath,
+KenKen, Math Maze, Sudoku, MindSnap, Pinball Recall, Hex — plus
+Queens, Tango, Zip, Sudoku Mini, Flip Match and Akhada Drills.
+Nothing buried. One Games tab, every game one tap away.
 
-🌙 MIDNIGHT ARENA
-A dark, arena-style design built for focus: big keypad, clear timers,
-score-race bars, and bot medallions that show exactly who you're facing.
+👀 SEE IT. THEN PLAY IT.
+Every game shows a quick visual how-to before your first bout.
+Practice any game solo, bina pressure ke — no rating at stake.
 
-🔒 PRIVATE BY DESIGN
-Pi Dangal has no internet permission. There is no account to create, no
-analytics, no ads, and no server. Your profile, rating, streaks and scores
-are stored only on your device. Uninstall the app and the data goes with it.
+🪜 PI SEEDHI
+A puzzle ladder that starts gentle. Three puzzles a level.
+Seedhi chadho.
 
-Play in airplane mode, on a train, in a village with one bar of signal —
-the akhada is always open, because it lives on your phone.
+🔥 STREAK. QUESTS. PIES.
+Daily streak with shields. Three quests a day. Pies and XP earned
+from real results — nothing to buy, ever.
+
+🔒 FULLY OFFLINE. FULLY YOURS.
+No internet permission. No account, no analytics, no server.
+Your rating, streak and scores live only on your phone.
+
+Train, bus, village, airplane mode — the akhada is always open.
 
 Dimaag ka dangal. Roz ka akhada.
 ```
 
-Honesty notes for whoever edits this:
+## Screenshots — upload in this order
 
-- Do not add claims like "improves IQ/memory", "millions of players",
-  star ratings, or "#1 brain game" — Play policy and basic honesty both
-  forbid unverifiable claims, and we have no such evidence.
-- "12 solo games" must match the shipped build; update the number if the
-  game count changes.
-- Keep the no-internet / no-ads / no-account lines only while they remain
-  true in the manifest and the build.
+In `screenshots/` beside this file, all 822×1782.
 
-## Category and tags
+1. `01-home-beat-sheru.png` — Beat Sheru, Easy/Standard/Hard, PLAY
+2. `02-games-all18.png` — Games tab, all 18 open (new in v1.4.2;
+   this closes the Arena-shot gap left in the v1.2.0 pack)
+3. `03-result-jeet.png` — JEET!, stars, next rival tease
+4. `04-seedhi.png` — Seedhi chadho, puzzle path
+5. `05-progress-climb.png` — rating, rival row, accuracy
+6. `06-welcome.png` — Dimaag ka dangal. Beat the computer.
 
-- **Category:** Games → Puzzle (primary suggestion).
-  - Alternative if Puzzle feels crowded: Games → Educational. Puzzle fits
-    better — these are competitive brain games, not a curriculum.
-- **Tags (pick up to 5 in Console, closest available):**
-  Brain Games, Puzzle, Logic, Math, Offline / Single Player.
-  If "Offline" is not offered as a tag, prefer: Number Puzzle, Sudoku,
-  Trivia-style alternatives only if they genuinely describe a shipped game.
-- **Content type:** Game. **Contains ads:** No. **In-app purchases:** No.
-- **Target audience:** general / teen-and-up casual players; do not opt
-  into the Designed for Families programme unless that decision is made
-  deliberately (it adds extra policy requirements).
+Honest note: #2 is from the v1.4.2 build; the other five are the
+v1.2.0 renders (played-in sample profile). Swap in on-device captures
+before submission if the shipped UI differs on your phone.
 
-## Screenshots — order and mapping
+## Feature graphic and icon
 
-Upload in this order (first two matter most — they show in search results).
-Filenames refer to `docs/screenshots/` in this repo. All 15 screens were captured at Batch 8 (822×1782, Play-accepted size)
-with a played-in sample profile; re-capture on a real device before
-submission if the UI changes.
+- `pi-dangal-feature-graphic-1024x500.png` — same graphic, pill
+  updated "12 OFFLINE GAMES" → "18 OFFLINE GAMES". The copy in the
+  repo (`docs/play-assets/`) still says 12.
+- `pi-dangal-icon-512.png` — unchanged.
 
-| # | Screen to show | File in `docs/screenshots/` | Caption idea (optional, baked-in or none) |
-|---|----------------|------------------------------|--------------------------------------------|
-| 1 | Home / arena hub with streak, quests, rating | `03-home.png` ✓ | Dimaag ka dangal. Roz ka akhada. |
-| 2 | Sprint bout in play vs a Dangal Bot (timer + score race) | `06-sprint-game.png` ✓ | Race the bot. Beat the clock. |
-| 3 | Game picker / Sprint detail with bot tiers | `05-bot-picker.png` ✓ | 12 games. Pick your opponent. |
-| 4 | Pi Seedhi ladder | `10-seedhi.png` ✓ | Climb today's Pi Seedhi. |
-| 5 | Akhada Drills | `11-drills.png` ✓ | Roz ki practice, bina pressure. |
-| 6 | Result / analysis after a bout | `09-result.png` ✓ | Every bout, analysed. |
-| 7 | Progress / badges / rating history | `12-progress.png` ✓ | Your rating, earned bout by bout. |
-| 8 | Welcome / onboarding | `01-welcome.png` ✓ | No account. No ads. Fully offline. |
+## Still valid from the v1.2.0 pack
 
-`02-setup.png` ✓ (goal/daily-goal setup) is a spare — use it only if a slot
-above cannot be captured; setup screens convert poorly as lead images.
-Play allows 2–8 phone screenshots; 6–8 good ones beat 8 padded ones.
-Do not use device frames or text overlays that misrepresent gameplay, and
-make sure every screenshot is from the actual v1.0.0 build.
+- Category: Games → Puzzle. Contains ads: No. In-app purchases: No.
+- Data safety: collects/shares nothing — still true while the app
+  has no INTERNET permission (verified in the v1.4.2 manifest), no
+  analytics/ads SDKs, no account. Re-verify against the release
+  build's merged manifest.
+- Content rating: no violence depiction (wrestling is a metaphor),
+  no gambling (Pies/XP cannot be bought or cashed out), no UGC, no
+  location/personal data.
+- Closed testing: a personal Play account created after 13 Nov 2023
+  needs 12 testers opted in for 14 continuous days before production
+  access. Start that clock early.
+- Honesty guardrails: no IQ/memory-improvement claims, no invented
+  players/ratings — none are in this copy; keep it that way.
 
-## Feature graphic brief (1024 × 500 px)
+## Still open before submission (not changed by this pack)
 
-- **Motif:** a glowing π as the centre of a wrestling akhada ring, seen
-  slightly from above — a circular ring of light on dark midnight-blue
-  arena floor, π standing in the middle like a pehlwan entering the pit.
-- **Palette:** Midnight Arena — deep midnight navy background, warm
-  gold/amber ring light, one accent (arena teal or magenta) used sparingly.
-  Match the in-app tokens; do not invent a new colour story for the store.
-- **Text:** "Pi Dangal" in the display face (Barlow Condensed), with the
-  tagline "Dimaag ka dangal. Roz ka akhada." beneath it, smaller. Keep text
-  in the centre-safe zone (Play crops/overlays edges on some surfaces);
-  nothing important within ~10% of any edge.
-- **Avoid:** stock photos, fake phone mockups with UI that isn't in the
-  app, rating stars, "free download" badges, or clutter — one π, one ring,
-  one line of text.
-- **Format:** PNG or JPEG, exactly 1024 × 500, no transparency.
-
-## Data safety form answers
-
-Answer in Play Console → App content → Data safety. These answers are only
-valid while the app truly has no INTERNET permission, no analytics/ads
-SDKs, and no account system — re-verify against the release build's merged
-manifest before submitting.
-
-- **Does your app collect or share any of the required user data types?**
-  **No.**
-- Data collected: **none.** Data shared: **none.**
-- (Because the answer above is No, the per-type table, encryption-in-transit,
-  and deletion-request questions are not applicable / should not appear.
-  If Console still asks: data is not transmitted off the device at all, so
-  there is nothing to encrypt in transit and no server-side deletion flow;
-  users delete everything by clearing app data or uninstalling.)
-- **Security practices:** no data leaves the device; the app does not even
-  request the INTERNET permission, which users can verify in system
-  settings.
-- Note: if a future version adds crash reporting, analytics, cloud backup
-  of its own, or any network feature, this form **must** be redone before
-  that version ships.
-
-## Content rating notes
-
-Complete the IARC questionnaire in Play Console → App content → Content
-ratings. Expected honest answers for v1.0.0:
-
-- Category: Game.
-- Violence: none — "dangal/akhada" is a wrestling metaphor; there is no
-  depiction of violence, injury, or combat.
-- Sexual content / nudity: none. Language: none (Hinglish tagline is clean).
-- Gambling: none — Pies/XP are earned in-app points with no purchases, no
-  cash-out, no chance-based wagering. Answer "no" to simulated gambling;
-  there is no betting mechanic.
-- User-generated content / user interaction: none — fully offline, no
-  chat, no sharing of user content with other users. (The system share
-  sheet, if used to share a result, sends text the user chooses to an app
-  the user picks; it is not in-app social interaction.)
-- Location, personal info, purchases: none collected, no in-app purchases.
-- Expected outcome: Everyone / PEGI 3-equivalent, but the rating is
-  whatever IARC assigns from the answers — do not print a rating in the
-  listing text.
-
-## Closed-testing note
-
-If the Play developer account is a **personal account created after
-13 Nov 2023**, Google requires a closed test with **at least 12 testers
-opted in for 14 continuous days** before you can apply for production
-access. Plan for this early: recruit 12+ real testers (friends/family with
-Android phones), publish to the Closed testing track, and keep them opted
-in for the full 14 days — the clock is about continuous opt-in, so start it
-as soon as a stable build exists, not when everything else is finished.
-Organisation accounts are exempt from this requirement. Verify the current
-rule in Play Console when you get there, as Google adjusts it.
+- Manual Android CI run on `09a1c5f` (also covers the lint that
+  OOM'd locally).
+- Upload keystore / signing secrets, hosted privacy-policy URL.
+- On-device captures if you want to replace the v1.2.0 renders.
