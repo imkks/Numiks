@@ -127,6 +127,15 @@ class ScreenshotTest {
     @Test fun gamesTab() = shot("16-games-tab") {
         GamesScreen(difficulty = BoutDifficulty.EASY, onGame = {})
     }
+    @Test fun gamesAll18() = shot("40-games-all18") {
+        GamesScreen(difficulty = BoutDifficulty.EASY, onGame = {}, seedhiLevel = 14)
+    }
+    @Test fun gamesSeedhiFilter() = shot("41-games-seedhi") {
+        GamesScreen(
+            difficulty = BoutDifficulty.EASY, onGame = {}, seedhiLevel = 14,
+            initialFilter = "Seedhi",
+        )
+    }
     @Test fun homeRail() = shot("17-home-rail") { homeContent() }
     @Test fun settings() = shot("15-settings") {
         ProfileScreen("Aarav", 1742, 340, 4820, 12, 1, sessions,
@@ -181,5 +190,45 @@ class ScreenshotTest {
                 PuzzleHowToScene("pinball_recall", step, progress, mod)
             }
         }
+    }
+    // Bug-hunt contact sheet (2026-12-27): every game bout + practice.
+    @Test fun boutAbility() = shot("27-bout-ability") {
+        BlitzGameScreen("ability", 3, 1200, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutTimeBank() = shot("28-bout-timebank") {
+        BlitzGameScreen("timebank", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutFastest() = shot("29-bout-fastest") {
+        BlitzGameScreen("fastest", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutAnzan() = shot("30-bout-anzan") {
+        PuzzleGameScreen("flash_anzan", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutCrossMath() = shot("31-bout-crossmath") {
+        PuzzleGameScreen("crossmath", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutMaze() = shot("32-bout-maze") {
+        PuzzleGameScreen("math_maze", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutSudoku() = shot("33-bout-sudoku") {
+        PuzzleGameScreen("sudoku", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutPinball() = shot("34-bout-pinball") {
+        PuzzleGameScreen("pinball_recall", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun boutHex() = shot("35-bout-hex") {
+        PuzzleGameScreen("hex", 2, 1000, 5, PiSettings(), difficulty = BoutDifficulty.EASY, onFinish = {})
+    }
+    @Test fun practicePinball() = shot("36-practice-pinball") {
+        PracticePuzzleScreen("pinball_recall", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceMindSnap() = shot("37-practice-mindsnap") {
+        PracticePuzzleScreen("mindsnap", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceAnzan() = shot("38-practice-anzan") {
+        PracticeMathScreen("flash_anzan", BoutDifficulty.EASY, {}, {}, {})
+    }
+    @Test fun practiceQueens() = shot("39-practice-queens") {
+        PracticeSeedhiScreen("queens", BoutDifficulty.EASY, {}, {})
     }
 }

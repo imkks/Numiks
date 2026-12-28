@@ -135,6 +135,8 @@ data class FastestFingerEvent(
     val botPoints: Int,
     val playerScore: Int,
     val botScore: Int,
+    /** Answer of the question this event resolved, for feedback UI. */
+    val correctAnswer: Int = 0,
 )
 
 enum class FastestFingerWinner { PLAYER, BOT, DRAW }
@@ -561,6 +563,7 @@ class FastestFingerSession(
                             botPoints = points,
                             playerScore = playerScore,
                             botScore = botScore,
+                            correctAnswer = currentQuestion.answer,
                         )
                     )
                     serveNext(botEventAtMs)
@@ -575,6 +578,7 @@ class FastestFingerSession(
                             botPoints = 0,
                             playerScore = playerScore,
                             botScore = botScore,
+                            correctAnswer = currentQuestion.answer,
                         )
                     )
                     if (playerLockedOut) {
@@ -593,6 +597,7 @@ class FastestFingerSession(
                                 botPoints = 0,
                                 playerScore = playerScore,
                                 botScore = botScore,
+                                correctAnswer = currentQuestion.answer,
                             )
                         )
                         serveNext(botEventAtMs)
@@ -618,6 +623,7 @@ class FastestFingerSession(
                         botPoints = 0,
                         playerScore = playerScore,
                         botScore = botScore,
+                        correctAnswer = currentQuestion.answer,
                     )
                 )
                 serveNext(timeoutAtMs)

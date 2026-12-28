@@ -83,7 +83,7 @@ private val HOW_TO_CAPTIONS: Map<String, List<String>> = mapOf(
     "math_maze" to listOf("Walk tiles", "Maths left→right", "Land on gold"),
     "sudoku" to listOf("1–4 each line", "No repeats", "Fill grid"),
     "mindsnap" to listOf("Tiles flash", "Remember spots", "Tap them back"),
-    "pinball_recall" to listOf("Watch ball", "Track bounces", "Call exit"),
+    "pinball_recall" to listOf("Watch ball", "Call exit", "See reveal"),
     "hex" to listOf("Place stones", "Connect your sides", "Block rival"),
 )
 
@@ -91,7 +91,7 @@ private val HOW_TO_SEEDHI_CAPTIONS: Map<String, List<String>> = mapOf(
     "queens" to listOf("One queen each", "No touching", "Fill board"),
     "tango" to listOf("Sun or moon", "Equals match", "Cross differs"),
     "zip" to listOf("Start at 1", "Visit every cell", "End at last"),
-    "sudoku_mini" to listOf("1–4 each line", "No repeats", "Fill grid"),
+    "sudoku_mini" to listOf("1–N each line", "No repeats", "Fill grid"),
     "flip_match" to listOf("Flip two", "Match pairs", "Clear board"),
 )
 

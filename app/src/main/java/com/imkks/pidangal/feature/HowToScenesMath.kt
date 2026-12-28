@@ -943,15 +943,29 @@ private fun SprintScene(step: Int, p: Float, m: TextMeasurer, lay: Layout) {
 // Ability — Mixed maths / Solve each / Streak = combo
 // ---------------------------------------------------------------------------
 
+/**
+ * Ability how-to examples. Every label is a real Ability preset shape
+ * (roots, sum of squares, HCF, exponents) — percentages belong to
+ * Akhada Drills and never appear in Ability.
+ */
+internal val ABILITY_HOW_TO_CHIPS: List<String> = listOf("√144", "6²+8²", "HCF", "9²")
+
+/** Solved example cards for the Ability how-to, question to answer. */
+internal val ABILITY_HOW_TO_CARDS: List<Pair<String, String>> = listOf(
+    "√144" to "12",
+    "6²+8²" to "100",
+    "9²" to "81",
+)
+
 @Composable
 private fun AbilityScene(step: Int, p: Float, m: TextMeasurer, lay: Layout) {
     when (step) {
         0 -> {
             val chips = listOf(
-                Triple("√144", MidnightArena.Lime, 92f to 72f),
-                Triple("25%", MidnightArena.Cyan, 268f to 72f),
-                Triple("HCF", VioletLight, 92f to 178f),
-                Triple("9²", MidnightArena.Rose, 268f to 178f),
+                Triple(ABILITY_HOW_TO_CHIPS[0], MidnightArena.Lime, 92f to 72f),
+                Triple(ABILITY_HOW_TO_CHIPS[1], MidnightArena.Cyan, 268f to 72f),
+                Triple(ABILITY_HOW_TO_CHIPS[2], VioletLight, 92f to 178f),
+                Triple(ABILITY_HOW_TO_CHIPS[3], MidnightArena.Rose, 268f to 178f),
             )
             val active = min(3, (p * 4f).toInt())
             Canvas(Modifier.fillMaxSize()) {
@@ -1003,9 +1017,9 @@ private fun AbilityScene(step: Int, p: Float, m: TextMeasurer, lay: Layout) {
         }
         1 -> {
             val cards = listOf(
-                Triple("√144", "12", MidnightArena.Lime),
-                Triple("80×25%", "20", MidnightArena.Cyan),
-                Triple("9²", "81", MidnightArena.Rose),
+                Triple(ABILITY_HOW_TO_CARDS[0].first, ABILITY_HOW_TO_CARDS[0].second, MidnightArena.Lime),
+                Triple(ABILITY_HOW_TO_CARDS[1].first, ABILITY_HOW_TO_CARDS[1].second, MidnightArena.Cyan),
+                Triple(ABILITY_HOW_TO_CARDS[2].first, ABILITY_HOW_TO_CARDS[2].second, MidnightArena.Rose),
             )
             Canvas(Modifier.fillMaxSize()) {
                 val st = Stage(size.width, size.height)

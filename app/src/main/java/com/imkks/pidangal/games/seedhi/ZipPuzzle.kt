@@ -100,6 +100,18 @@ data class ZipPuzzle(
     fun isSolved(path: List<Cell>): Boolean = check(path).isSolved
 
     /**
+     * True when [path] is unfinished but its head has no unvisited
+     * neighbour — the player is trapped and must undo. [check] alone
+     * calls this a legal prefix, so without this the board just looks
+     * stuck with no explanation.
+     */
+    fun isDeadEnd(path: List<Cell>): Boolean {
+        if (path.isEmpty() || path.size >= cellCount) return false
+        val visited = path.toSet()
+        return path.last().neighbours(size).none { it !in visited }
+    }
+
+    /**
      * Hint support: the next solution cell when [path] is still a prefix of
      * the stored solution; null when the player has diverged (UI should
      * suggest undoing back to the divergence) or the path is complete.

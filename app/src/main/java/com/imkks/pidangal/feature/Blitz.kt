@@ -14,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -53,7 +54,7 @@ val GAME_META = mapOf(
     ),
     "ability" to GameMeta(
         "Ability", "90s",
-        listOf("HCF · LCM · roots · powers", "Harder = bigger points", "Wrong breaks combo"),
+        listOf("HCF · LCM · roots · powers", "Fast = bigger points", "Wrong breaks combo"),
         "90s", category = "BLITZ",
     ),
     "timebank" to GameMeta(
@@ -332,9 +333,12 @@ internal fun BlitzGameScreen(
                             val lastEv = events.last()
                             statusPositive = false
                             statusLine = when (lastEv.type) {
-                                FastestFingerEventType.BOT_WON -> "${bot.name} took it!"
-                                FastestFingerEventType.QUESTION_EXPIRED -> "Timed out"
-                                FastestFingerEventType.QUESTION_DEAD -> "Both missed!"
+                                FastestFingerEventType.BOT_WON ->
+                                    "${bot.name} took it! ✗ ${lastEv.correctAnswer}"
+                                FastestFingerEventType.QUESTION_EXPIRED ->
+                                    "Timed out ✗ ${lastEv.correctAnswer}"
+                                FastestFingerEventType.QUESTION_DEAD ->
+                                    "Both missed! ✗ ${lastEv.correctAnswer}"
                                 else -> ""
                             }
                         } else if (events.any { it.type == FastestFingerEventType.BOT_WRONG_LOCKED }) {
@@ -346,10 +350,10 @@ internal fun BlitzGameScreen(
                     if (elapsed >= 60_000) { finish(false); break }
                 }
                 timeBank != null -> {
-                    if (timeBankBot != null && timeBankBot.busted && elapsed >= timeBankBot.survivedMs && statusLine.isEmpty()) {
-                        statusPositive = true
-                        statusLine = "${bot.name} busted!"
-                    }
+                    // Bot-busted is derived from elapsed at render time
+                    // (see bank row below), not latched into statusLine:
+                    // statusLine holds the ±bank delta after every answer,
+                    // so a latched message here would never show.
                     if (timeBank.checkBust(elapsed)) { finish(false); break }
                 }
             }
@@ -365,14 +369,22 @@ internal fun BlitzGameScreen(
                 val v = ability.submit(parsed, elapsed)
                 if (!v.accepted) return
                 correct = v.correct; points = v.points
-                statusLine = ""
+                statusPositive = v.correct
+                // Wrong feedback must outlive the 120 ms shake (and exist
+                // at all under reduced motion): show the answer until the
+                // next submit replaces it.
+                statusLine = if (v.correct) "" else wrongAnswerFeedback(v.correctAnswer)
             }
             timeBank != null -> {
                 val v = timeBank.submit(parsed, elapsed)
                 if (!v.accepted) return
                 correct = v.correct; points = v.points
                 statusPositive = v.bankDeltaMs >= 0
-                statusLine = if (v.bankDeltaMs >= 0) "+${v.bankDeltaMs / 1000}s" else "${v.bankDeltaMs / 1000}s"
+                statusLine = if (v.correct) {
+                    bankDeltaLabel(v.bankDeltaMs)
+                } else {
+                    "${wrongAnswerFeedback(v.correctAnswer)} · ${bankDeltaLabel(v.bankDeltaMs)}"
+                }
                 if (v.finished) { input = ""; finish(false); return }
             }
             else -> {
@@ -380,10 +392,27 @@ internal fun BlitzGameScreen(
                 correct = v.correct; points = v.points
                 statusPositive = v.correct
                 statusLine = when {
-                    v.botTookIt -> "${bot.name} took it!"
-                    v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED -> "Locked out!"
+                    v.botTookIt -> "${bot.name} took it! ${wrongAnswerFeedback(v.correctAnswer)}"
+                    v.outcome == FastestFingerSubmitOutcome.ALREADY_RESOLVED &&
+                        v.resolvedOutcome == FastestFingerOutcome.EXPIRED ->
+                        "Timed out ${wrongAnswerFeedback(v.correctAnswer)}"
+                    v.outcome == FastestFingerSubmitOutcome.ALREADY_RESOLVED ->
+                        "Both missed! ${wrongAnswerFeedback(v.correctAnswer)}"
+                    v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED &&
+                        v.questionResolved ->
+                        "Both missed! ${wrongAnswerFeedback(v.correctAnswer)}"
+                    v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED ->
+                        "Locked out! ${wrongAnswerFeedback(v.correctAnswer)}"
                     v.outcome == FastestFingerSubmitOutcome.REJECTED_LOCKED -> "Locked out!"
                     else -> ""
+                }
+                if (v.outcome == FastestFingerSubmitOutcome.ALREADY_RESOLVED ||
+                    v.outcome == FastestFingerSubmitOutcome.REJECTED_FINISHED
+                ) {
+                    // Answer was discarded (question already gone / bout
+                    // over): clear it without a wrong shake — it may have
+                    // been right, just late.
+                    input = ""; tick++; return
                 }
                 if (!v.questionResolved && (v.outcome == FastestFingerSubmitOutcome.PLAYER_WRONG_LOCKED ||
                         v.outcome == FastestFingerSubmitOutcome.REJECTED_LOCKED)
@@ -405,8 +434,11 @@ internal fun BlitzGameScreen(
     val totalSeconds = when (game) { "ability" -> 90; "timebank" -> (TimeBankRules.maxBankMsFor(difficulty) / 1000).toInt(); else -> 60 }
 
     val animateHud = !LocalReducedMotion.current
+    // Short screens: shrink chrome so the keypad never clips off-screen.
+    val compact = LocalConfiguration.current.screenHeightDp < 720
+    val playerLockedOut = fastest?.playerLockedOut == true
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { paused = true }) { Icon(Icons.Filled.Pause, "Pause", tint = MidnightArena.Text) }
             GameMotif(gameId = game, modifier = Modifier.size(38.dp))
@@ -425,7 +457,7 @@ internal fun BlitzGameScreen(
         ) {
             TimerRing(
                 fraction = if (totalSeconds > 0) (secondsLeft.toFloat() / totalSeconds).coerceIn(0f, 1f) else 0f,
-                modifier = Modifier.size(64.dp)
+                modifier = Modifier.size(if (compact) 52.dp else 64.dp)
                     .semantics { contentDescription = "$secondsLeft seconds left" },
                 color = if (secondsLeft < 10) MidnightArena.Rose else MidnightArena.Lime,
                 centerText = "$secondsLeft",
@@ -439,25 +471,40 @@ internal fun BlitzGameScreen(
         }
         if (bankMs != null) {
             Spacer(Modifier.height(6.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 IconNumber(GlyphKind.CLOCK, "${elapsed / 1000}s", tint = MidnightArena.Cyan)
+                if (timeBankBot != null &&
+                    isBotBustedAt(timeBankBot.busted, timeBankBot.survivedMs, elapsed)
+                ) {
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        "${bot.name} busted!",
+                        color = MidnightArena.Lime, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    )
+                }
             }
         }
         Spacer(Modifier.weight(1f))
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
             key(tick) {
                 Text(
-                    questionText, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                    fontSize = if (questionText.length > 12) 52.sp else 76.sp,
+                    // Hidden while paused: no free thinking time.
+                    if (paused) "Paused" else questionText,
+                    fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    fontSize = questionFontSp(questionText.length, compact).sp,
                     color = MidnightArena.Text, textAlign = TextAlign.Center,
                 )
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(if (compact) 8.dp else 18.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(MidnightArena.Card)
                         .border(1.dp, MidnightArena.Border, RoundedCornerShape(16.dp))
-                        .clickable(enabled = !paused) {
+                        .clickable(enabled = !paused && !playerLockedOut) {
                             input = if (input.startsWith("-")) input.drop(1) else "-$input"
                         },
                     contentAlignment = Alignment.Center,
@@ -466,7 +513,7 @@ internal fun BlitzGameScreen(
                 }
                 Spacer(Modifier.width(12.dp))
                 Box(
-                    Modifier.width(210.dp).height(72.dp).clip(RoundedCornerShape(24.dp))
+                    Modifier.width(210.dp).height(if (compact) 60.dp else 72.dp).clip(RoundedCornerShape(24.dp))
                         .background(MidnightArena.Card)
                         .border(1.5.dp, MidnightArena.Lime.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
                         .shake(wrongTick),
@@ -479,7 +526,7 @@ internal fun BlitzGameScreen(
                 }
                 Spacer(Modifier.width(64.dp))
             }
-            Box(Modifier.height(38.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.height(if (compact) 32.dp else 38.dp), contentAlignment = Alignment.Center) {
                 if (statusLine.isNotEmpty()) {
                     Text(
                         statusLine,
@@ -492,20 +539,21 @@ internal fun BlitzGameScreen(
         }
         NumericKeypad(
             onDigit = { d ->
-                if (!paused && !finished) {
-                    val next = (input + d).take(8)
+                if (!paused && !finished && !playerLockedOut) {
+                    val next = appendAnswerDigit(input, d, maxLength = 8)
                     input = next
                     val digits = next.removePrefix("-")
                     val answerDigits = answer.toString().removePrefix("-")
                     if (next == answer.toString() || digits.length >= answerDigits.length) submitInput(next)
                 }
             },
-            onClear = { if (!paused) input = "" },
-            onBackspace = { if (!paused) input = input.dropLast(1) },
-            enabled = !paused && !finished,
+            onClear = { if (!paused && !playerLockedOut) input = "" },
+            onBackspace = { if (!paused && !playerLockedOut) input = input.dropLast(1) },
+            enabled = !paused && !finished && !playerLockedOut,
             hapticsEnabled = settings.hapticsOn,
+            keyHeight = if (compact) 64.dp else 68.dp,
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
     }
 
     if (paused && !finished) {
@@ -550,6 +598,58 @@ internal fun rivalMood(playerScore: Int, rivalScore: Int): RivalMood = when {
     rivalScore > playerScore -> RivalMood.HAPPY
     playerScore > rivalScore -> RivalMood.BEATEN
     else -> RivalMood.FIERCE
+}
+
+/**
+ * Append a keypad [digit] to [input], normalising a lone leading zero:
+ * "0" then 5 is "5", not "05" — otherwise the digit-count auto-submit
+ * judges "05" (or a first "0" against a 1-digit answer) before the player
+ * has typed the number they meant. "10" then 0 stays "100"; "-0" then 5
+ * is "-5". Result is capped at [maxLength] characters.
+ */
+internal fun appendAnswerDigit(input: String, digit: Int, maxLength: Int = 7): String {
+    val base = when (input) {
+        "0" -> ""
+        "-0" -> "-"
+        else -> input
+    }
+    return (base + digit).take(maxLength)
+}
+
+/** Short wrong-answer feedback that stays up until the next answer. */
+internal fun wrongAnswerFeedback(correctAnswer: Int): String = "✗ $correctAnswer"
+
+/**
+ * Bank delta label with honest sub-second precision: a capped +500 ms is
+ * "+0.5s", not "+0s"; a busting −2,500 ms is "−2.5s", not "−2s".
+ */
+internal fun bankDeltaLabel(deltaMs: Long): String {
+    val sign = if (deltaMs < 0) "−" else "+"
+    val absMs = kotlin.math.abs(deltaMs)
+    return if (absMs % 1000L == 0L) {
+        "$sign${absMs / 1000}s"
+    } else {
+        val tenths = (absMs + 50) / 100
+        "$sign${tenths / 10}.${tenths % 10}s"
+    }
+}
+
+/** True once the Time Bank bot's bank has emptied on the bout clock. */
+internal fun isBotBustedAt(botBusted: Boolean, botSurvivedMs: Long, elapsedMs: Long): Boolean =
+    botBusted && elapsedMs >= botSurvivedMs
+
+/**
+ * Question font size (sp) by text length, so long questions
+ * ("Largest prime factor of 2400", two-step mixed) fit one line instead
+ * of wrapping and pushing the keypad off short screens.
+ */
+internal fun questionFontSp(textLength: Int, compact: Boolean = false): Int {
+    val base = when {
+        textLength > 18 -> 40
+        textLength > 12 -> 52
+        else -> 76
+    }
+    return if (compact) minOf(base, 56) else base
 }
 
 /**

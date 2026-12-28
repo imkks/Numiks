@@ -367,3 +367,19 @@ object DrillSampleCodec {
         }
     }
 }
+
+/**
+ * Drill auto-submit rule: exact match, or full digit count reached —
+ * except a sign mismatch at full length is held, not judged. Drills are
+ * untimed learning, so typing the digits of a negative answer before
+ * tapping the minus toggle must not submit the positive twin as wrong;
+ * toggling the sign then submits. Backspace/clear always escape the hold.
+ */
+fun shouldAutoSubmitDrill(input: String, answer: Int): Boolean {
+    val value = input.toIntOrNull() ?: return false
+    if (value == answer) return true
+    val digits = input.removePrefix("-")
+    if (digits.length < answer.toString().removePrefix("-").length) return false
+    val signMismatch = answer != 0 && (input.startsWith("-") != (answer < 0))
+    return !signMismatch
+}

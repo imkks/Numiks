@@ -944,7 +944,10 @@ private fun DrawScope.pzMindSnap(step: Int, p: Float) {
 }
 
 // ---------------------------------------------------------------------------
-// Pinball Recall — watch the ball bounce off pegs, then call its exit slot.
+// Pinball Recall — Watch the ball flow, Call the exit, See the reveal.
+// Mirrors the game exactly: ball + trail show in Watch, hide in Call
+// (entry marker stays, pegs dim), flow again in Reveal with pick vs
+// actual marked. The demo call is one slot off (+40) so both marks show.
 // ---------------------------------------------------------------------------
 
 private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
@@ -967,6 +970,7 @@ private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
         Triple(2, 3, 1), Triple(2, 4, -1), Triple(3, 0, 1), Triple(3, 4, -1),
     )
     val exitCol = 3
+    val guessCol = 2 // one off: Reveal shows pick ✕ vs actual ✓ (+40)
     val ballPath = listOf(
         Offset(colX(1), topY),
         Offset(colX(1), rowY(0)),
@@ -980,18 +984,20 @@ private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
     val wall = MidnightArena.Faint.copy(alpha = 0.5f)
     drawLine(wall, Offset(ox, topY - colW * 0.2f), Offset(ox, slotY), 3f, StrokeCap.Round)
     drawLine(wall, Offset(ox + boardW, topY - colW * 0.2f), Offset(ox + boardW, slotY), 3f, StrokeCap.Round)
-    // Entry marker above the drop column.
+    // Entry marker above the drop column — stays visible in every beat.
     val entry = Offset(colX(1), topY - colW * 0.42f)
-    drawLine(MidnightArena.Cyan, entry + Offset(-colW * 0.16f, 0f), entry + Offset(colW * 0.16f, 0f), 4f, StrokeCap.Round)
+    drawCircle(MidnightArena.Lime.copy(alpha = 0.25f), colW * 0.30f, entry + Offset(0f, colW * 0.16f))
+    drawLine(MidnightArena.Lime, entry + Offset(-colW * 0.16f, 0f), entry + Offset(colW * 0.16f, 0f), 4f, StrokeCap.Round)
     drawLine(
-        MidnightArena.Cyan, entry + Offset(0f, colW * 0.05f),
+        MidnightArena.Lime, entry + Offset(0f, colW * 0.05f),
         entry + Offset(0f, colW * 0.30f), 4f, StrokeCap.Round,
     )
 
+    // Watch (0) and Reveal (2) flow the ball; Call (1) hides it.
     val dropT = when (step) {
         0 -> seg(p, 0.06f, 0.92f)
-        1 -> seg(p, 0.05f, 0.95f)
-        else -> 1f
+        2 -> seg(p, 0.08f, 0.88f)
+        else -> 0f
     }
     val segIndex = (dropT * (ballPath.size - 1)).toInt().coerceIn(0, ballPath.size - 2)
 
@@ -1001,7 +1007,7 @@ private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
         val slope = dir * colW * 0.20f
         val col = when {
             hit > 0.03f -> MidnightArena.Lime.copy(alpha = baseAlpha)
-            else -> MidnightArena.Muted.copy(alpha = baseAlpha)
+            else -> MidnightArena.Cyan.copy(alpha = baseAlpha)
         }
         if (hit > 0.03f) {
             drawCircle(MidnightArena.Lime.copy(alpha = 0.22f * hit * baseAlpha), colW * 0.34f, ctr)
@@ -1010,54 +1016,34 @@ private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
             col, ctr + Offset(-len, -slope), ctr + Offset(len, slope),
             colW * (0.13f + 0.05f * hit), StrokeCap.Round,
         )
-        drawCircle(col, colW * 0.07f, ctr)
+        drawCircle(Color.White.copy(alpha = 0.85f * baseAlpha), colW * 0.07f, ctr)
     }
 
-    val pegAlpha = if (step == 2) 1f - 0.82f * seg(p, 0.05f, 0.35f) else 1f
+    // Call beat: pegs dimmed (Easy/practice scaffold), ball gone.
+    val pegAlpha = if (step == 1) 0.32f else 1f
     decoys.forEach { (r, c, d) -> peg(r, c, d, 0f, pegAlpha * 0.55f) }
     pathPegs.forEachIndexed { i, (r, c, d) ->
         val hit = when (step) {
-            0 -> if (segIndex > i) 1f else seg(p, 0.06f + i * 0.20f, 0.24f + i * 0.20f)
-            1 -> stagger(p, i, pathPegs.size, 0.12f, 0.9f)
-            else -> 0f
+            1 -> 0f
+            else -> if (segIndex > i) 1f else seg(p, 0.06f + i * 0.20f, 0.24f + i * 0.20f)
         }
         peg(r, c, d, hit, pegAlpha)
-        if (step == 1 && hit > 0.4f) {
-            // Direction arrow showing which way the peg threw the ball.
-            val ctr = Offset(colX(c), rowY(r))
-            val tip = ctr + Offset(d * colW * 0.52f, colW * 0.30f)
-            drawLine(
-                MidnightArena.Lime.copy(alpha = 0.85f * hit),
-                ctr + Offset(d * colW * 0.20f, colW * 0.16f), tip,
-                colW * 0.07f, StrokeCap.Round,
-            )
-            drawLine(
-                MidnightArena.Lime.copy(alpha = 0.85f * hit), tip,
-                tip + Offset(-d * colW * 0.18f, -colW * 0.02f), colW * 0.07f, StrokeCap.Round,
-            )
-            drawLine(
-                MidnightArena.Lime.copy(alpha = 0.85f * hit), tip,
-                tip + Offset(-d * colW * 0.02f, -colW * 0.18f), colW * 0.07f, StrokeCap.Round,
-            )
-        }
     }
 
-    // Trail + ball (steps 0-1); step 2 hides the board and asks for the call.
-    if (step < 2) {
-        pzTrail(ballPath, dropT, MidnightArena.Cyan, colW * 0.09f, alpha = 0.75f, dashed = step == 0)
+    if (step != 1) {
+        pzTrail(ballPath, dropT, MidnightArena.Cyan, colW * 0.09f, alpha = 0.85f)
         val ball = pzAlongPath(ballPath, dropT)
-        drawCircle(MidnightArena.Cyan.copy(alpha = 0.30f), colW * 0.30f, ball)
-        drawCircle(Color.White, colW * 0.19f, ball)
-        drawCircle(MidnightArena.Cyan, colW * 0.19f, ball, style = Stroke(width = colW * 0.06f))
-    }
-    if (step == 1) {
-        // Bounce counter dots across the top.
-        for (i in 0 until rows) {
-            val a = stagger(p, i, rows, 0.12f, 0.9f)
+        drawCircle(MidnightArena.Cyan.copy(alpha = 0.32f), colW * 0.34f, ball)
+        drawCircle(Color.White, colW * 0.20f, ball)
+        drawCircle(MidnightArena.Cyan, colW * 0.20f, ball, style = Stroke(width = colW * 0.06f))
+    } else {
+        // Thought dots where the ball was: hold the exit in mind.
+        for (i in 0..2) {
+            val a = stagger(p, i, 3, 0.10f, 0.55f)
             drawCircle(
-                if (a > 0.5f) MidnightArena.Lime else MidnightArena.Elevated,
-                colW * 0.11f,
-                Offset(size.width / 2f + (i - 1.5f) * colW * 0.42f, size.height * 0.055f),
+                MidnightArena.Cyan.copy(alpha = 0.25f + 0.65f * a),
+                colW * (0.07f + 0.03f * i),
+                Offset(size.width / 2f + (i - 1) * colW * 0.36f, size.height * 0.055f),
             )
         }
     }
@@ -1066,43 +1052,61 @@ private fun DrawScope.pzPinball(step: Int, p: Float, measurer: TextMeasurer) {
     for (c in 0 until cols) {
         val ctr = Offset(colX(c), slotY + colW * 0.28f)
         val isExit = c == exitCol
+        val isGuess = c == guessCol
         val reveal = when (step) {
             0 -> seg(p, 0.82f, 1f)
-            1 -> seg(p, 0.85f, 1f)
-            else -> seg(p, 0.45f, 0.8f)
+            1 -> 0f
+            else -> seg(p, 0.78f, 0.98f)
         }
+        val callPop = if (step == 1 && isGuess) seg(p, 0.45f, 0.75f) else 0f
         val tl = ctr - Offset(colW * 0.42f, colW * 0.30f)
         val rad = CornerRadius(colW * 0.16f, colW * 0.16f)
         drawRoundRect(
-            if (isExit) MidnightArena.Lime.copy(alpha = 0.12f + 0.30f * reveal)
-            else MidnightArena.Card,
+            when {
+                isExit && reveal > 0.03f -> MidnightArena.Lime.copy(alpha = 0.12f + 0.30f * reveal)
+                isGuess && step == 2 -> MidnightArena.Rose.copy(alpha = 0.28f * reveal)
+                isGuess && callPop > 0.03f -> MidnightArena.Violet.copy(alpha = 0.35f * callPop)
+                else -> MidnightArena.Card
+            },
             tl, Size(colW * 0.84f, colW * 0.60f), rad,
         )
         drawRoundRect(
-            if (isExit) MidnightArena.Lime.copy(alpha = 0.4f + 0.6f * reveal)
-            else MidnightArena.Border,
+            when {
+                isExit && reveal > 0.03f -> MidnightArena.Lime.copy(alpha = 0.4f + 0.6f * reveal)
+                isGuess && step == 2 -> MidnightArena.Rose.copy(alpha = reveal)
+                isGuess && callPop > 0.03f -> MidnightArena.Violet.copy(alpha = callPop)
+                else -> MidnightArena.Border
+            },
             tl, Size(colW * 0.84f, colW * 0.60f), rad,
-            style = Stroke(width = if (isExit) colW * 0.05f else 1.5f),
+            style = Stroke(width = if ((isExit && reveal > 0.03f) || isGuess) colW * 0.05f else 1.5f),
         )
         pzText(
-            measurer, if (step == 2 && reveal < 0.5f) "?" else "${c + 1}",
+            measurer, if (step == 1) "?" else "${c + 1}",
             ctr, colW * 0.42f,
-            if (isExit && reveal > 0.5f) MidnightArena.Lime else MidnightArena.Muted,
+            when {
+                isExit && reveal > 0.5f -> MidnightArena.Lime
+                isGuess && step == 2 && reveal > 0.5f -> MidnightArena.Rose
+                else -> MidnightArena.Muted
+            },
         )
-        if (isExit && step == 2) {
+        if (step == 1 && isGuess) {
             val tap = seg(p, 0.35f, 0.75f)
-            if (tap in 0.02f..0.98f) pzTapRing(ctr, colW * 0.55f, tap, MidnightArena.Lime)
-            pzTickBadge(ctr + Offset(colW * 0.40f, -colW * 0.34f), colW * 0.20f, seg(p, 0.7f, 0.95f))
-            // The ball drops into the called slot.
-            val drop = seg(p, 0.55f, 0.9f)
-            if (drop > 0.01f) {
-                val ballY = slotY - colW * 0.9f + drop * colW * 0.85f
-                drawCircle(Color.White.copy(alpha = drop), colW * 0.17f, Offset(colX(exitCol), ballY))
-                drawCircle(
-                    MidnightArena.Cyan.copy(alpha = drop), colW * 0.17f,
-                    Offset(colX(exitCol), ballY), style = Stroke(width = colW * 0.05f),
+            if (tap in 0.02f..0.98f) pzTapRing(ctr, colW * 0.55f, tap, MidnightArena.Violet)
+        }
+        if (step == 2 && isExit) {
+            pzTickBadge(ctr + Offset(colW * 0.40f, -colW * 0.34f), colW * 0.20f, reveal)
+            if (reveal > 0.03f) {
+                pzText(
+                    measurer, "+40", ctr + Offset(0f, -colW * 0.62f),
+                    colW * 0.40f, MidnightArena.Lime.copy(alpha = reveal),
                 )
             }
+        }
+        if (step == 2 && isGuess) {
+            pzCross(
+                ctr + Offset(colW * 0.40f, -colW * 0.34f), colW * 0.36f,
+                MidnightArena.Rose, alpha = reveal,
+            )
         }
     }
 }
@@ -1138,7 +1142,7 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
     val rivalPath = listOf(2 to 0, 3 to 0, 3 to 2, 2 to 3, 2 to 4)
     val blocker = 3 to 1
 
-    // Edge bars: lime top/bottom are yours, rose left/right are the rival's.
+    // Edge bars: lime top/bottom are yours, violet left/right are the rival's.
     val edgePulse = when (step) {
         1 -> 0.55f + 0.45f * seg(p, 0.1f, 0.6f)
         else -> 0.75f
@@ -1156,13 +1160,13 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
         dx * 0.16f, StrokeCap.Round,
     )
     drawLine(
-        MidnightArena.Rose.copy(alpha = 0.65f),
+        MidnightArena.Violet.copy(alpha = 0.65f),
         center(0, 0) + Offset(-radius * 1.25f, -dy * 0.3f),
         center(n - 1, 0) + Offset(-radius * 1.25f, dy * 0.3f),
         dx * 0.16f, StrokeCap.Round,
     )
     drawLine(
-        MidnightArena.Rose.copy(alpha = 0.65f),
+        MidnightArena.Violet.copy(alpha = 0.65f),
         center(0, n - 1) + Offset(radius * 1.25f, -dy * 0.3f),
         center(n - 1, n - 1) + Offset(radius * 1.25f, dy * 0.3f),
         dx * 0.16f, StrokeCap.Round,
@@ -1207,17 +1211,17 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
             )
             order.forEachIndexed { i, (r, c, isMine) ->
                 val pop = stagger(p, i, order.size, 0.06f, 0.95f)
-                stone(r, c, if (isMine) MidnightArena.Lime else MidnightArena.Rose, pop)
+                stone(r, c, if (isMine) MidnightArena.Lime else MidnightArena.Violet, pop)
                 if (pop in 0.02f..0.98f) {
                     pzTapRing(
                         center(r, c), radius * 0.95f, pop,
-                        if (isMine) MidnightArena.Lime else MidnightArena.Rose,
+                        if (isMine) MidnightArena.Lime else MidnightArena.Violet,
                     )
                 }
             }
         }
         1 -> {
-            rival.forEach { (r, c) -> stone(r, c, MidnightArena.Rose.copy(alpha = 0.75f), 1f) }
+            rival.forEach { (r, c) -> stone(r, c, MidnightArena.Violet.copy(alpha = 0.75f), 1f) }
             // Chain lights up stone by stone, top edge to bottom edge.
             val chainT = seg(p, 0.10f, 0.9f)
             pzTrail(
@@ -1238,10 +1242,10 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
             val creep = seg(p, 0.05f, 0.55f)
             pzTrail(
                 rivalPath.map { (r, c) -> center(r, c) }, creep,
-                MidnightArena.Rose, dx * 0.12f, alpha = 0.55f, dashed = true,
+                MidnightArena.Violet, dx * 0.12f, alpha = 0.55f, dashed = true,
             )
             listOf(2 to 0, 3 to 0, 3 to 2, 2 to 3, 2 to 4).forEachIndexed { i, (r, c) ->
-                stone(r, c, MidnightArena.Rose, stagger(p, i, 5, 0.05f, 0.6f))
+                stone(r, c, MidnightArena.Violet, stagger(p, i, 5, 0.05f, 0.6f))
             }
             mine.filter { it != blocker }.forEach { (r, c) ->
                 stone(r, c, MidnightArena.Lime.copy(alpha = 0.85f), 1f)
@@ -1257,7 +1261,7 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
             )
             pzCross(
                 center(3, 2) + Offset(dx * 0.42f, -dy * 0.5f), dx * 0.42f,
-                MidnightArena.Rose, alpha = seg(p, 0.8f, 1f),
+                MidnightArena.Violet, alpha = seg(p, 0.8f, 1f),
             )
         }
     }
@@ -1268,15 +1272,16 @@ private fun DrawScope.pzHex(step: Int, p: Float) {
 // ---------------------------------------------------------------------------
 
 private fun DrawScope.pzQueens(step: Int, p: Float) {
+    // Four connected regions, exactly one solution queen in each.
     val regions = listOf(
-        listOf(0, 0, 1, 1),
-        listOf(0, 2, 2, 1),
-        listOf(3, 3, 2, 1),
-        listOf(3, 3, 4, 4),
+        listOf(0, 0, 0, 1),
+        listOf(2, 0, 1, 1),
+        listOf(2, 2, 3, 1),
+        listOf(2, 3, 3, 3),
     )
     val regionColors = listOf(
         Color(0xFF7C3AED), Color(0xFF22D3EE), Color(0xFFF59E0B),
-        Color(0xFFFB7185), Color(0xFF2DD4BF),
+        Color(0xFFFB7185),
     )
     val queens = listOf(0 to 1, 1 to 3, 2 to 0, 3 to 2)
     val b = pzBoard(4, 4)
@@ -1298,7 +1303,7 @@ private fun DrawScope.pzQueens(step: Int, p: Float) {
         }
     }
     // Region outlines; step 2 lights each region as its queen lands.
-    for (region in 0..4) {
+    for (region in 0..3) {
         val cells = buildSet {
             for (r in 0..3) for (c in 0..3) if (regions[r][c] == region) add(r to c)
         }

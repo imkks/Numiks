@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -43,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.imkks.pidangal.design.BarlowCondensed
 import com.imkks.pidangal.design.GlyphKind
+import com.imkks.pidangal.design.LocalReducedMotion
 import com.imkks.pidangal.design.MidnightArena
 import com.imkks.pidangal.design.PrimaryCta
 import com.imkks.pidangal.design.SecondaryCta
@@ -71,6 +75,7 @@ import com.imkks.pidangal.games.puzzle.MindSnapMode
 import com.imkks.pidangal.games.puzzle.MindSnapRound
 import com.imkks.pidangal.games.puzzle.PinballEngine
 import com.imkks.pidangal.games.puzzle.PinballRound
+import com.imkks.pidangal.games.puzzle.PinballTrace
 import com.imkks.pidangal.games.puzzle.SudokuDifficulty
 import com.imkks.pidangal.games.puzzle.SudokuEngine
 import com.imkks.pidangal.games.puzzle.SudokuPuzzle
@@ -543,7 +548,7 @@ private fun PracticeKenKenBoard(
         return
     }
     var grid by remember(seed) { mutableStateOf(active.givens) }
-    var selected by remember(seed) { mutableIntStateOf(-1) }
+    var selected by remember(seed) { mutableIntStateOf(active.givens.indexOfFirst { it == 0 }) }
     var finished by remember(seed) { mutableStateOf(false) }
     var solutionShown by remember(seed) { mutableStateOf(false) }
     val attempt = remember(seed) { PracticeAttempt() }
@@ -717,7 +722,7 @@ private fun PracticeSudokuBoard(
     }
     val n = size.size
     var grid by remember(seed) { mutableStateOf(active.givens) }
-    var selected by remember(seed) { mutableIntStateOf(-1) }
+    var selected by remember(seed) { mutableIntStateOf(active.givens.indexOfFirst { it == 0 }) }
     var finished by remember(seed) { mutableStateOf(false) }
     var solutionShown by remember(seed) { mutableStateOf(false) }
     val attempt = remember(seed) { PracticeAttempt() }
@@ -767,7 +772,14 @@ private fun PracticeSudokuBoard(
                                     if (i in conflicts) 1.5.dp else 0.5.dp,
                                     if (i in conflicts) MidnightArena.Rose else MidnightArena.Border,
                                 )
-                                .clickable(enabled = !given && !finished) { selected = i },
+                                .clickable(enabled = !given && !finished, role = Role.Button) { selected = i }
+                                .semantics {
+                                    contentDescription = "Sudoku row ${r + 1} column ${c + 1}" + when {
+                                        given -> ", given ${grid[i]}"
+                                        grid[i] != 0 -> ", ${grid[i]}"
+                                        else -> ", empty"
+                                    }
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             if (grid[i] != 0) Text(
@@ -879,7 +891,7 @@ private fun PracticeMazeBoard(
             Spacer(Modifier.weight(1f))
             IconNumber(
                 GlyphKind.PATH,
-                "${result.value?.toString() ?: "…"} · ${path.size}",
+                "${mazeRunningValue(puzzle, path)?.toString() ?: "…"} · ${path.size}",
                 tint = MidnightArena.Lime, fontSize = 20.sp,
             )
         }
@@ -981,7 +993,12 @@ private fun PracticeMazeBoard(
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             SecondaryCta(
                 "Undo",
-                onClick = { if (!finished && path.size > 1) applyPath(path.dropLast(1)) },
+                onClick = {
+                    if (!finished && path.size > 1) {
+                        hintCell = -1
+                        applyPath(path.dropLast(1))
+                    }
+                },
                 modifier = Modifier.weight(1f),
             )
             SecondaryCta(
@@ -1059,17 +1076,22 @@ private fun PracticeMindSnapBoard(
         phase = "flash"
         taps = emptyList()
         hintCell = -1
+        seqStep = -1
+        // Lead-in so the first lit tile is never missed (eyes on grid).
+        delay(450)
         if (mode == MindSnapMode.GRID) {
+            seqStep = -2 // grid lit (seqStep unused in GRID)
+            delay(round.config.flashMs)
             seqStep = -1
-            delay(round.config.flashMs + 400)
         } else {
             val stepMs = MindSnapEngine.sequenceStepMs(round.config)
             for (idx in round.litCells.indices) {
                 seqStep = idx
-                delay(stepMs)
+                delay(stepMs - 90)
+                seqStep = -1 // brief blank so steps read as steps
+                delay(90)
             }
-            seqStep = -1
-            delay(200)
+            delay(150)
         }
         // A solution/submit during the flash wins over the timer.
         if (phase == "flash") phase = "recall"
@@ -1103,7 +1125,8 @@ private fun PracticeMindSnapBoard(
                     for (c in 0 until n) {
                         val i = r * n + c
                         val lit = when {
-                            phase == "flash" && mode == MindSnapMode.GRID -> i in round.litSet
+                            phase == "flash" && mode == MindSnapMode.GRID ->
+                                seqStep == -2 && i in round.litSet
                             phase == "flash" ->
                                 seqStep in round.litCells.indices && round.litCells[seqStep] == i
                             phase == "done" && solutionShown -> i in round.litSet
@@ -1111,9 +1134,14 @@ private fun PracticeMindSnapBoard(
                         }
                         val tapOrder = taps.indexOf(i)
                         val tapped = tapOrder >= 0
-                        val correctSpot = phase == "done" && !solutionShown && tapped && i in round.litSet
-                        val wrongSpot = phase == "done" && !solutionShown && tapped && i !in round.litSet
-                        val missedSpot = phase == "done" && !solutionShown && !tapped && i in round.litSet
+                        val revealCells = if (phase == "done" && !solutionShown) {
+                            MindSnapEngine.revealCells(round, taps)
+                        } else {
+                            null
+                        }
+                        val correctSpot = revealCells != null && i in revealCells.correct
+                        val wrongSpot = revealCells != null && i in revealCells.wrong
+                        val missedSpot = revealCells != null && i in revealCells.missed
                         Box(
                             Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(14.dp))
                                 .background(
@@ -1133,7 +1161,7 @@ private fun PracticeMindSnapBoard(
                                     },
                                     RoundedCornerShape(14.dp),
                                 )
-                                .clickable(enabled = phase == "recall") {
+                                .clickable(enabled = phase == "recall", role = Role.Button) {
                                     hintCell = -1
                                     taps = if (tapped) {
                                         taps.filterNot { it == i }
@@ -1141,6 +1169,16 @@ private fun PracticeMindSnapBoard(
                                         taps + i
                                     } else {
                                         taps
+                                    }
+                                }
+                                .semantics {
+                                    contentDescription = "Tile row ${r + 1} column ${c + 1}" + when {
+                                        lit -> ", lit"
+                                        correctSpot -> ", correct"
+                                        wrongSpot -> ", wrong"
+                                        missedSpot -> ", missed, was lit"
+                                        tapped -> ", selected ${tapOrder + 1}"
+                                        else -> ""
                                     }
                                 },
                             contentAlignment = Alignment.Center,
@@ -1185,6 +1223,7 @@ private fun PracticeMindSnapBoard(
                         replayTick++
                     }
                 },
+                enabled = phase != "done",
                 modifier = Modifier.weight(1f),
             )
             PrimaryCta(
@@ -1232,9 +1271,13 @@ private fun PracticeMindSnapBoard(
 }
 
 // ---------------------------------------------------------------------------
-// Pinball Recall — study the pegs, call the exit, watch the trace.
-// (Arena semantics: the ball is never shown before the call, or there
-// would be nothing to recall. Replay = study again / replay the trace.)
+// Pinball Recall — Watch → Call → Reveal, same ball flow as the arena.
+// Watch: big glowing ball drops through the pegs with a trail; Replay is
+// unlimited and free. Call: ball + trail hide, pegs stay dimmed-visible
+// (practice scaffold), entry marker stays, tap the exit. Reveal: ball
+// flows again, pick vs actual marked, explicit Next. Reduced motion:
+// full path drawn statically, Call is an explicit tap. Record on the
+// call only: exact = true, anything else = false, exactly once.
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -1253,163 +1296,105 @@ private fun PracticePinballBoard(
     val round = remember(level, seed, difficulty) {
         PinballEngine.generate(level, seed, roundIndex, difficulty)
     }
-    val cols = round.config.columns
-    var phase by remember(seed) { mutableStateOf("study") } // study | guess | done
+    var phase by remember(seed) { mutableStateOf("watch") } // watch | call | reveal
     var guess by remember(seed) { mutableIntStateOf(-1) }
     var hintShown by remember(seed) { mutableStateOf(false) }
     var solutionShown by remember(seed) { mutableStateOf(false) }
-    var traceStep by remember(seed) { mutableIntStateOf(-1) }
-    var traceTick by remember(seed) { mutableIntStateOf(0) }
+    var progress by remember(seed) { mutableFloatStateOf(0f) }
+    var replayTick by remember(seed) { mutableIntStateOf(0) }
+    val reducedMotion = LocalReducedMotion.current
     val attempt = remember(seed) { PracticeAttempt() }
     val hintHalf = remember(round) { practicePinballHintHalf(round) }
 
-    // Trace replay: ball walks pathColumns top to bottom on feedback.
-    LaunchedEffect(phase, traceTick) {
-        if (phase != "done") {
-            traceStep = -1
-            return@LaunchedEffect
-        }
-        for (step in 0..round.config.rows) {
-            traceStep = step
-            delay(340)
+    LaunchedEffect(phase, replayTick) {
+        when (phase) {
+            "watch" -> {
+                if (reducedMotion) {
+                    progress = 1f // static full path; Call is explicit
+                } else {
+                    progress = 0f
+                    animatePinballFlow(PinballTrace.durationMs(round.config.rows)) { progress = it }
+                    delay(450) // hold on the exit so the landing registers
+                    if (phase == "watch") phase = "call"
+                }
+            }
+            "reveal" -> {
+                if (reducedMotion) progress = 1f
+                else {
+                    progress = 0f
+                    animatePinballFlow(PinballTrace.durationMs(round.config.rows)) { progress = it }
+                }
+            }
+            else -> progress = 0f
         }
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    fun next() {
+        attempt.abandonAfterSolution()?.let { session.record(it) }
+        onNext()
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             IconNumber(GlyphKind.PATH, "In ↓${round.entryColumn + 1}", tint = MidnightArena.Muted, fontSize = 19.sp)
             Spacer(Modifier.weight(1f))
             Text(
                 when (phase) {
-                    "study" -> "Study pegs"
-                    "guess" -> "Exit column?"
+                    "watch" -> "Watch the ball"
+                    "call" -> "Call exit"
                     else -> "Exit ${round.exitColumn + 1}"
                 },
                 color = MidnightArena.Lime, fontWeight = FontWeight.Bold, fontSize = 18.sp,
             )
         }
         Spacer(Modifier.height(12.dp))
-        if (phase == "study" || phase == "done") {
-            Row(Modifier.fillMaxWidth(0.9f)) {
-                for (c in 0 until cols) {
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        Text(
-                            if (c == round.entryColumn) "▼" else "·",
-                            color = if (c == round.entryColumn) MidnightArena.Lime
-                            else MidnightArena.Faint,
-                            fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
-            Column(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxWidth(0.9f),
-            ) {
-                for (r in 0 until round.config.rows) {
-                    Row(Modifier.fillMaxWidth()) {
-                        for (c in 0 until cols) {
-                            val peg = round.pegAt(r, c)
-                            val ballHere = phase == "done" && traceStep == r &&
-                                round.pathColumns[r] == c
-                            Box(Modifier.weight(1f).height(30.dp), contentAlignment = Alignment.Center) {
-                                when {
-                                    ballHere -> Box(
-                                        Modifier.size(20.dp).clip(CircleShape)
-                                            .background(MidnightArena.Gold),
-                                    )
-                                    peg != null -> Text(
-                                        if (peg.direction > 0) "╲" else "╱",
-                                        color = MidnightArena.Cyan,
-                                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
+        PinballBoard(
+            round = round,
+            ballProgress = if (phase == "call") null else progress,
+            // Practice always keeps pegs dimmed-visible in Call.
+            pegAlpha = if (phase == "call") 0.35f else 1f,
+            guessColumn = guess,
+            showExit = phase == "reveal",
+            hintHalf = if (hintShown && phase == "call") hintHalf else null,
+            boardDescription = when (phase) {
+                "watch" -> "Watch the ball drop from column ${round.entryColumn + 1} through the pegs"
+                "call" -> "Ball hidden. Entry column ${round.entryColumn + 1}. Tap an exit column."
+                else -> "Ball exited column ${round.exitColumn + 1}" +
+                    if (guess >= 0) ". You picked ${guess + 1}." else "."
+            },
+            onCall = if (phase == "call") {
+                { c ->
+                    if (phase == "call") {
+                        guess = c
+                        progress = 0f
+                        phase = "reveal"
+                        // Record on the call: exact true, else false, once.
+                        val record = if (c == round.exitColumn) {
+                            attempt.complete()
+                        } else {
+                            attempt.fail()
                         }
+                        record?.let { session.record(it) }
                     }
                 }
-                // Exit slots under the board; the trace lands here.
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    for (c in 0 until cols) {
-                        val isExit = c == round.exitColumn
-                        val landed = phase == "done" && traceStep >= round.config.rows
-                        Box(
-                            Modifier.weight(1f).height(44.dp).clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    when {
-                                        landed && isExit -> MidnightArena.Lime.copy(alpha = 0.35f)
-                                        phase == "done" && c == guess && !isExit ->
-                                            MidnightArena.Rose.copy(alpha = 0.30f)
-                                        else -> MidnightArena.Card
-                                    },
-                                )
-                                .border(
-                                    1.dp,
-                                    if (landed && isExit) MidnightArena.Lime else MidnightArena.Border,
-                                    RoundedCornerShape(12.dp),
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                "${c + 1}", fontFamily = BarlowCondensed,
-                                fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                                color = if (landed && isExit) MidnightArena.Lime
-                                else MidnightArena.Text,
-                            )
-                        }
-                    }
-                }
-            }
-        } else {
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                for (c in 0 until cols) {
-                    val inHintHalf = hintShown && c in hintHalf
-                    Box(
-                        Modifier.weight(1f).height(84.dp).clip(RoundedCornerShape(16.dp))
-                            .background(
-                                if (inHintHalf) MidnightArena.Gold.copy(alpha = 0.18f)
-                                else MidnightArena.Card,
-                            )
-                            .border(
-                                if (inHintHalf) 2.dp else 1.dp,
-                                if (inHintHalf) MidnightArena.Gold else MidnightArena.Border,
-                                RoundedCornerShape(16.dp),
-                            )
-                            .clickable {
-                                guess = c
-                                phase = "done"
-                                // Record on the call: exact true, else false, once.
-                                val record = if (c == round.exitColumn) {
-                                    attempt.complete()
-                                } else {
-                                    attempt.fail()
-                                }
-                                record?.let { session.record(it) }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "${c + 1}", fontFamily = BarlowCondensed,
-                            fontWeight = FontWeight.Bold, fontSize = 30.sp,
-                            color = MidnightArena.Text,
-                        )
-                    }
-                }
-            }
-        }
+            } else null,
+        )
         Spacer(Modifier.height(14.dp))
         PracticeFeedback(
             correct = when {
-                phase != "done" -> null
+                phase != "reveal" -> null
                 solutionShown -> false
                 else -> guess == round.exitColumn
             },
             message = when {
-                phase == "study" -> "Trace it in your head"
-                phase == "guess" && hintShown ->
+                phase == "watch" && reducedMotion -> "Path shown — call the exit"
+                phase == "watch" -> "Track the bounces"
+                phase == "call" && hintShown ->
                     "Exit is in ${hintHalf.first + 1}–${hintHalf.last + 1}"
-                phase == "guess" -> "Tap the exit"
+                phase == "call" -> "Tap the exit"
                 solutionShown -> "Watch the ball"
                 guess == round.exitColumn -> "Exact exit ✓"
                 abs(guess - round.exitColumn) == 1 -> "Close! Exit ${round.exitColumn + 1}"
@@ -1422,40 +1407,48 @@ private fun PracticePinballBoard(
                 "Replay",
                 onClick = {
                     when (phase) {
-                        "guess" -> phase = "study"
-                        "done" -> traceTick++
-                        else -> {} // already studying; untimed, look as long as you like
+                        // Unlimited watch replays; from Call, watch again.
+                        "watch", "call" -> { phase = "watch"; replayTick++ }
+                        "reveal" -> replayTick++
                     }
                 },
                 modifier = Modifier.weight(1f),
             )
             PrimaryCta(
-                "Call exit →",
-                onClick = { if (phase == "study") phase = "guess" },
-                enabled = phase == "study",
+                when (phase) {
+                    "watch" -> "Call exit →"
+                    "reveal" -> "Next →"
+                    else -> "Tap exit"
+                },
+                onClick = {
+                    when (phase) {
+                        "watch" -> phase = "call"
+                        "reveal" -> next()
+                        else -> {}
+                    }
+                },
+                enabled = phase != "call" && (phase != "reveal" || progress >= 1f),
                 modifier = Modifier.weight(1f),
             )
         }
         Spacer(Modifier.height(12.dp))
         PracticeActionRow(
             onHint = {
-                if (phase != "done") {
+                if (phase != "reveal") {
                     hintShown = true
-                    if (phase == "study") phase = "guess"
+                    if (phase == "watch") phase = "call"
                 }
             },
             onSolution = {
-                if (phase != "done") {
+                if (phase != "reveal") {
                     attempt.showSolution()
                     solutionShown = true
-                    phase = "done"
+                    progress = 0f
+                    phase = "reveal"
                     attempt.complete()?.let { session.record(it) }
                 }
             },
-            onNext = {
-                attempt.abandonAfterSolution()?.let { session.record(it) }
-                onNext()
-            },
+            onNext = { next() },
         )
     }
 }
@@ -1495,6 +1488,7 @@ private fun PracticeHexBoard(
     var hintCell by remember(seed) { mutableIntStateOf(-1) }
     var routeCells by remember(seed) { mutableStateOf<Set<Int>>(emptySet()) }
     var solutionShown by remember(seed) { mutableStateOf(false) }
+    var swapNotice by remember(seed) { mutableStateOf(false) }
     val attempt = remember(seed) { PracticeAttempt() }
     val winner = state.winner
     val winningPath = remember(state) {
@@ -1522,6 +1516,7 @@ private fun PracticeHexBoard(
         if (thinking && aiOn && state.winner == null && state.toMove == HexPlayer.SECOND) {
             delay(450)
             val move = HexEngine.chooseMove(state, BotProfile.forTier(aiTier), seed + state.moveCount * 131L)
+            if (move is HexMove.Swap) swapNotice = true
             thinking = false
             applyState(HexEngine.applyMove(state, move))
         } else if (thinking && (!aiOn || state.toMove != HexPlayer.SECOND)) {
@@ -1578,7 +1573,7 @@ private fun PracticeHexBoard(
             val gap = 2.dp
             val totalCellsEquivalent = size + (size - 1) * 0.48f
             val available = maxWidth - gap * (size - 1)
-            val cellSize = (available / totalCellsEquivalent).coerceIn(18.dp, 44.dp)
+            val cellSize = (available / totalCellsEquivalent).coerceIn(12.dp, 44.dp)
             val rowStep = cellSize * 0.48f
             Column(verticalArrangement = Arrangement.spacedBy(gap)) {
                 for (r in 0 until size) {
@@ -1621,6 +1616,7 @@ private fun PracticeHexBoard(
                                             cell == HexCell.EMPTY &&
                                             (!aiOn || state.toMove == HexPlayer.FIRST),
                                     ) {
+                                        swapNotice = false
                                         applyState(HexEngine.place(state, i))
                                     }
                                     .semantics {
@@ -1652,11 +1648,25 @@ private fun PracticeHexBoard(
                 winner != null && solutionShown -> "Connected — route was shown"
                 winner == HexPlayer.FIRST -> "Top to bottom ✓"
                 winner == HexPlayer.SECOND -> "Left to right ✓"
+                swapNotice -> "Swap! Violet stole the stone"
                 hintCell >= 0 -> "Try the ringed cell"
                 routeCells.isNotEmpty() -> "Gold dots: shortest Lime route"
                 else -> "${size}×$size · connect your sides"
             },
         )
+        // Solo swap rule: Violet may steal Lime's opening stone instead
+        // of placing (the AI does this on its own in AI mode).
+        if (!aiOn && state.swapAvailable && winner == null) {
+            Spacer(Modifier.height(10.dp))
+            SecondaryCta(
+                "Swap — Violet steals stone",
+                onClick = {
+                    swapNotice = true
+                    applyState(HexEngine.swap(state))
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             SecondaryCta(
@@ -1676,6 +1686,7 @@ private fun PracticeHexBoard(
                         state = target
                         hintCell = -1
                         routeCells = emptySet()
+                        swapNotice = false
                     }
                 },
                 enabled = history.isNotEmpty() && !thinking,
@@ -1689,6 +1700,8 @@ private fun PracticeHexBoard(
                         history = emptyList()
                         hintCell = -1
                         routeCells = emptySet()
+                        swapNotice = false
+                        solutionShown = false
                     }
                 },
                 enabled = history.isNotEmpty() && !thinking,
@@ -1699,6 +1712,7 @@ private fun PracticeHexBoard(
         PracticeActionRow(
             onHint = {
                 if (winner == null && !thinking) {
+                    swapNotice = false
                     hintCell = practiceHexHintCell(state) ?: -1
                     routeCells = emptySet()
                 }
@@ -1707,6 +1721,7 @@ private fun PracticeHexBoard(
                 if (winner == null) {
                     attempt.showSolution()
                     solutionShown = true
+                    swapNotice = false
                     hintCell = -1
                     routeCells = practiceHexRoute(size, state.cells, HexPlayer.FIRST).toSet()
                 }
@@ -1786,8 +1801,17 @@ private fun PracticeQueensBoard(
                                     },
                                     RoundedCornerShape(10.dp),
                                 )
-                                .clickable(enabled = !finished) {
+                                .clickable(enabled = !finished, role = Role.Button) {
                                     applyQueens(if (cell in queens) queens - cell else queens + cell)
+                                }
+                                .semantics {
+                                    contentDescription = "Queens row ${r + 1} column ${c + 1}, " +
+                                        "colour ${active.regionAt(cell) + 1}" + when {
+                                            isConflict -> ", queen, conflict"
+                                            cell in queens -> ", queen"
+                                            cell in hinted -> ", hinted"
+                                            else -> ""
+                                        }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -1920,6 +1944,14 @@ private fun PracticeTangoBoard(
                                                     }
                                                 },
                                             )
+                                        }
+                                        .semantics {
+                                            contentDescription = "Tango row ${r + 1} column ${c + 1}" + when {
+                                                given -> ", given ${if (v == TangoCell.SUN) "sun" else "moon"}"
+                                                v == TangoCell.SUN -> ", sun"
+                                                v == TangoCell.MOON -> ", moon"
+                                                else -> ", empty"
+                                            } + if (conflict) ", conflict" else ""
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -2096,6 +2128,16 @@ private fun PracticeZipBoard(
                                             applyPath(path + cell)
                                         }
                                     }
+                                }
+                                .semantics {
+                                    contentDescription = "Zip row ${r + 1} column ${c + 1}" + when {
+                                        wp != null -> ", waypoint $wp"
+                                        else -> ""
+                                    } + when {
+                                        isHead -> ", path head"
+                                        inPath -> ", in path"
+                                        else -> ""
+                                    }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2122,7 +2164,7 @@ private fun PracticeZipBoard(
             correct = when {
                 finished && !solutionShown -> true
                 finished -> false
-                check.problem != null -> false
+                check.problem != null || puzzle.isDeadEnd(path) -> false
                 else -> null
             },
             message = when {
@@ -2130,6 +2172,7 @@ private fun PracticeZipBoard(
                 finished -> "Solution path shown"
                 check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER -> "Out of order — undo"
                 check.problem != null -> "Path broken — undo"
+                puzzle.isDeadEnd(path) -> "Dead end — undo"
                 else -> "${path.size}/${puzzle.cellCount} cells"
             },
         )
@@ -2254,6 +2297,15 @@ private fun PracticeFlipBoard(
                                         } else if (outcome == FlipOutcome.MISMATCH) {
                                             busy = true
                                         }
+                                    }
+                                    .semantics {
+                                        contentDescription = "Card row ${r + 1} column ${c + 1}" + when {
+                                            game.isMatched(i) -> ", matched"
+                                            faceUp -> ", face up"
+                                            isHinted -> ", hinted pair"
+                                            revealAll -> ", revealed"
+                                            else -> ", face down"
+                                        }
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -2291,7 +2343,10 @@ private fun PracticeFlipBoard(
         PracticeActionRow(
             onHint = {
                 if (!finished) {
-                    game.hintPair()?.let { (a, b) -> hintedPair = setOf(a, b) }
+                    val hintedSymbols = hintedPair.map { game.deck[it] }.toSet()
+                    game.hintPair(hintedSymbols)?.let { (a, b) ->
+                        hintedPair = hintedPair + a + b
+                    }
                 }
             },
             onSolution = {

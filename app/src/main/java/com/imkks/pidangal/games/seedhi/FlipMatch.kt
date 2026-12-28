@@ -108,11 +108,15 @@ class FlipMatchGame(
 
     /**
      * Hint support: positions of one still-unmatched pair (the lowest
-     * symbol id with both cards unmatched), or null when won. The caller
-     * charges the hint through [SeedhiLadder.onHint] before showing it.
+     * symbol id with both cards unmatched), or null when won. Pass
+     * [excludingSymbols] (symbols already revealed by earlier hints) so
+     * a repeat hint reveals a NEW pair instead of charging again for
+     * the same two cards. The caller charges the hint through
+     * [SeedhiLadder.onHint] before showing it.
      */
-    fun hintPair(): Pair<Int, Int>? {
+    fun hintPair(excludingSymbols: Set<Int> = emptySet()): Pair<Int, Int>? {
         for (symbol in 0 until pairs) {
+            if (symbol in excludingSymbols) continue
             val positions = deck.indices.filter { deck[it] == symbol && !matched[it] }
             if (positions.size == 2) return positions[0] to positions[1]
         }

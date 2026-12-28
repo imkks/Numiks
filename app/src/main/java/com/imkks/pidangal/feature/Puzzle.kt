@@ -1,10 +1,13 @@
 package com.imkks.pidangal.feature
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -17,7 +20,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -294,13 +303,8 @@ internal fun PuzzleGameScreen(
                 "pinball_recall" -> PinballPlay(tier, seed, bot, paused, difficulty) { s, b, c, a -> finish(s > b, s, b, c, a) }
                 "flash_anzan" -> AnzanPlay(tier, seed, bot, settings, paused, difficulty) { s, b, c, a -> finish(s > b, s, b, c, a) }
                 "hex" -> HexPlay(tier, seed, bot, paused, difficulty) { won, moves ->
-                    finish(
-                        won,
-                        if (won) 300 + maxOf(0, 200 - moves * 4) else moves * 4,
-                        if (won) moves * 4 else 300,
-                        if (won) 1 else 0,
-                        1,
-                    )
+                    val (score, botScore) = hexBoutScores(won, moves)
+                    finish(won, score, botScore, if (won) 1 else 0, 1)
                 }
             }
             if (paused) {
@@ -410,12 +414,17 @@ private fun SudokuBoard(rating: Int, seed: Long, settings: PiSettings, boutDiffi
         return
     }
     var grid by remember(seed) { mutableStateOf(active.givens) }
-    var selected by remember(seed) { mutableIntStateOf(-1) }
+    var selected by remember(seed) { mutableIntStateOf(active.givens.indexOfFirst { it == 0 }) }
     val conflicts = remember(grid) { SudokuEngine.conflicts(grid, size) }
     val n = size.size
     val diffLabel = difficulty.name.lowercase().replaceFirstChar { it.uppercase() }
-    Column {
-        IconNumber(GlyphKind.TARGET, "${n}×$n $diffLabel · 1–$n", tint = MidnightArena.Muted)
+    // Scrollable: 9×9 board + digit pad exceeds small-height screens.
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        IconNumber(
+            GlyphKind.TARGET,
+            if (conflicts.isNotEmpty()) "Repeat in a line/box" else "${n}×$n $diffLabel · 1–$n",
+            tint = if (conflicts.isNotEmpty()) MidnightArena.Rose else MidnightArena.Muted,
+        )
         Spacer(Modifier.height(10.dp))
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
@@ -483,15 +492,20 @@ private fun KenKenBoard(rating: Int, seed: Long, settings: PiSettings, boutDiffi
         return
     }
     var grid by remember(seed) { mutableStateOf(active.givens) }
-    var selected by remember(seed) { mutableIntStateOf(-1) }
+    var selected by remember(seed) { mutableIntStateOf(active.givens.indexOfFirst { it == 0 }) }
     val conflicts = remember(grid) { KenKenEngine.conflicts(active, grid) }
     val cageColors = listOf(
         MidnightArena.Lime, MidnightArena.Cyan, MidnightArena.Violet,
         Color(0xFFF59E0B), MidnightArena.Rose, Color(0xFF2DD4BF),
     )
     val diffLabel = difficulty.name.lowercase().replaceFirstChar { it.uppercase() }
-    Column {
-        IconNumber(GlyphKind.TARGET, "${n}×$n $diffLabel · cages = target", tint = MidnightArena.Muted)
+    // Scrollable: 6×6 board + digit pad exceeds small-height screens.
+    Column(Modifier.verticalScroll(rememberScrollState())) {
+        IconNumber(
+            GlyphKind.TARGET,
+            if (conflicts.isNotEmpty()) "Check the rose cells" else "${n}×$n $diffLabel · cages = target",
+            tint = if (conflicts.isNotEmpty()) MidnightArena.Rose else MidnightArena.Muted,
+        )
         Spacer(Modifier.height(10.dp))
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
@@ -571,7 +585,8 @@ private fun CrossMathBoard(rating: Int, seed: Long, settings: PiSettings, boutDi
         }
     }
 
-    Column {
+    // Scrollable: square 5×5 board + keypad exceeds most phone heights.
+    Column(Modifier.verticalScroll(rememberScrollState())) {
         IconNumber(GlyphKind.BALANCE, "Rows + columns balance", tint = MidnightArena.Muted)
         Spacer(Modifier.height(16.dp))
         puzzle.displayCells().chunked(5).forEach { row ->
@@ -626,8 +641,13 @@ private fun CrossMathBoard(rating: Int, seed: Long, settings: PiSettings, boutDi
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            if (input.isEmpty()) "Tap a blank" else input,
-            color = MidnightArena.Muted, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+            when {
+                conflicts.isNotEmpty() -> "A line doesn't balance"
+                input.isEmpty() -> "Tap a blank"
+                else -> input
+            },
+            color = if (conflicts.isNotEmpty()) MidnightArena.Rose else MidnightArena.Muted,
+            modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(8.dp))
         NumericKeypad(
@@ -639,19 +659,32 @@ private fun CrossMathBoard(rating: Int, seed: Long, settings: PiSettings, boutDi
     }
 }
 
+/**
+ * Running left-to-right value of a maze [path] for display: when the path
+ * ends on an operator tile the value so far (prefix ending on the last
+ * number tile) still shows, instead of evaluatePath's null for the
+ * even-length path. Null only when malformed / inexact division.
+ */
+internal fun mazeRunningValue(puzzle: MathMazePuzzle, path: List<Int>): Int? {
+    val prefix = if (path.size % 2 == 0) path.dropLast(1) else path
+    if (prefix.isEmpty()) return null
+    return MathMazeEngine.evaluatePath(puzzle, prefix).value
+}
+
 @Composable
 private fun MazeBoard(rating: Int, seed: Long, boutDifficulty: BoutDifficulty, onSolved: () -> Unit) {
     val diff = remember(rating, boutDifficulty) { mathMazeDifficultyForRating(rating, boutDifficulty) }
     val puzzle = remember(diff, seed) { MathMazeEngine.generate(diff, seed) }
     var path by remember(seed) { mutableStateOf(listOf(puzzle.start)) }
     val result = remember(path) { MathMazeEngine.evaluatePath(puzzle, path) }
-    Column {
+    // Scrollable: 6×6 board + controls can exceed small-height screens.
+    Column(Modifier.verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconNumber(GlyphKind.TARGET, "= ${puzzle.targetValue}", tint = MidnightArena.Gold, fontSize = 20.sp)
             Spacer(Modifier.weight(1f))
             IconNumber(
                 GlyphKind.PATH,
-                "${result.value?.toString() ?: "…"} · ${path.size}",
+                "${mazeRunningValue(puzzle, path)?.toString() ?: "…"} · ${path.size}",
                 tint = MidnightArena.Lime, fontSize = 20.sp,
             )
         }
@@ -716,10 +749,16 @@ private fun MazeBoard(rating: Int, seed: Long, boutDifficulty: BoutDifficulty, o
             SecondaryCta("Undo", onClick = { if (path.size > 1) path = path.dropLast(1) }, modifier = Modifier.weight(1f))
             SecondaryCta("Restart", onClick = { path = listOf(puzzle.start) }, modifier = Modifier.weight(1f))
         }
-        if (path.last() == puzzle.goal && result.error != MazePathError.NONE) {
+        if (result.error == MazePathError.INEXACT_DIVISION ||
+            (path.last() == puzzle.goal && result.error != MazePathError.NONE)
+        ) {
             Spacer(Modifier.height(8.dp))
             Text(
-                "Not ${puzzle.targetValue} yet — undo.",
+                if (result.error == MazePathError.INEXACT_DIVISION) {
+                    "÷ must divide exactly — undo."
+                } else {
+                    "Not ${puzzle.targetValue} yet — undo."
+                },
                 color = MidnightArena.Rose, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
             )
         }
@@ -737,34 +776,45 @@ private fun MindSnapPlay(
     var score by remember { mutableIntStateOf(0) }
     var botScore by remember { mutableIntStateOf(0) }
     var perfects by remember { mutableIntStateOf(0) }
-    var phase by remember { mutableStateOf("flash") }
+    var phase by remember { mutableStateOf("flash") } // flash | recall | reveal
     var seqStep by remember { mutableIntStateOf(-1) }
     var taps by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var lastResult by remember { mutableStateOf<MindSnapResult?>(null) }
     // Rounds 1-3: GRID recall; Rounds 4-5: SEQUENCE recall (order matters).
     val mode = if (round >= 3) MindSnapMode.SEQUENCE else MindSnapMode.GRID
     val current = remember(round) { MindSnapEngine.generate(level, seed, round, mode, difficulty) }
     val n = current.config.gridSize
+    val reveal = if (phase == "reveal") MindSnapEngine.revealCells(current, taps) else null
 
     LaunchedEffect(round, paused) {
         if (paused) return@LaunchedEffect
         if (phase != "flash") return@LaunchedEffect
         taps = emptyList()
+        seqStep = -1
+        // Lead-in: eyes move from the Lock-in button to the grid before
+        // anything lights up, so the first tile is never missed.
+        delay(450)
         if (mode == MindSnapMode.GRID) {
+            seqStep = -2 // grid lit (seqStep unused in GRID)
+            delay(current.config.flashMs)
             seqStep = -1
-            delay(current.config.flashMs + 400)
         } else {
             val stepMs = MindSnapEngine.sequenceStepMs(current.config) // row 17: 450ms floor
             for (idx in current.litCells.indices) {
                 seqStep = idx
-                delay(stepMs)
+                delay(stepMs - 90)
+                seqStep = -1 // brief blank so consecutive tiles read as steps
+                delay(90)
             }
-            seqStep = -1
-            delay(200)
+            delay(150)
         }
-        phase = "recall"
+        if (phase == "flash") phase = "recall"
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(
                 "${round + 1}/5", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
@@ -774,6 +824,7 @@ private fun MindSnapPlay(
             Text(
                 when {
                     phase == "flash" -> "Watch!"
+                    phase == "reveal" -> if (lastResult?.perfect == true) "Perfect!" else "Reveal"
                     mode == MindSnapMode.SEQUENCE -> "Tap in order!"
                     else -> "Tap tiles!"
                 },
@@ -793,35 +844,55 @@ private fun MindSnapPlay(
                     for (c in 0 until n) {
                         val i = r * n + c
                         val lit = phase == "flash" && when (mode) {
-                            MindSnapMode.GRID -> i in current.litSet
+                            MindSnapMode.GRID -> seqStep == -2 && i in current.litSet
                             MindSnapMode.SEQUENCE -> seqStep in current.litCells.indices && current.litCells[seqStep] == i
                         }
                         val tapOrder = taps.indexOf(i)
                         val tapped = tapOrder >= 0
+                        val isCorrect = reveal != null && i in reveal.correct
+                        val isWrong = reveal != null && i in reveal.wrong
+                        val isMissed = reveal != null && i in reveal.missed
                         Box(
                             Modifier.weight(1f).aspectRatio(1f).clip(RoundedCornerShape(14.dp))
                                 .background(
                                     when {
                                         lit -> MidnightArena.Lime
+                                        isCorrect -> MidnightArena.Lime.copy(alpha = 0.55f)
+                                        isWrong -> MidnightArena.Rose.copy(alpha = 0.55f)
                                         tapped -> MidnightArena.Violet
                                         else -> MidnightArena.Card
                                     },
                                 )
-                                .border(1.dp, MidnightArena.Border, RoundedCornerShape(14.dp))
-                                .clickable(enabled = phase == "recall" && !paused) {
+                                .border(
+                                    if (isMissed) 2.dp else 1.dp,
+                                    if (isMissed) MidnightArena.Gold else MidnightArena.Border,
+                                    RoundedCornerShape(14.dp),
+                                )
+                                .clickable(enabled = phase == "recall" && !paused, role = Role.Button) {
                                     if (tapped) {
                                         taps = taps.filterNot { it == i }
                                     } else if (taps.size < current.config.maxTaps) {
                                         taps = taps + i
                                     }
+                                }
+                                .semantics {
+                                    contentDescription = "Tile row ${r + 1} column ${c + 1}" + when {
+                                        lit -> ", lit"
+                                        isCorrect -> ", correct"
+                                        isWrong -> ", wrong"
+                                        isMissed -> ", missed, was lit"
+                                        tapped -> ", selected ${tapOrder + 1}"
+                                        else -> ""
+                                    }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (tapped && mode == MindSnapMode.SEQUENCE) {
-                                Text(
+                            when {
+                                tapped && mode == MindSnapMode.SEQUENCE -> Text(
                                     "${tapOrder + 1}", fontFamily = BarlowCondensed,
                                     fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Color.White,
                                 )
+                                isMissed -> Text("·", fontSize = 28.sp, color = MidnightArena.Gold)
                             }
                         }
                     }
@@ -829,10 +900,11 @@ private fun MindSnapPlay(
             }
         }
         Spacer(Modifier.height(18.dp))
-        if (phase == "recall") {
-            PrimaryCta(
+        when (phase) {
+            "recall" -> PrimaryCta(
                 "Lock in ${taps.size}/${current.config.litCount}",
                 onClick = {
+                    if (phase != "recall" || paused) return@PrimaryCta
                     val res = MindSnapEngine.score(current, taps)
                     // Simulate bot per-tile recall using BotProfile.memoryRecall.
                     val botRng = Random(seed + round * 997L + 13L)
@@ -845,18 +917,53 @@ private fun MindSnapPlay(
                     val botRes = MindSnapEngine.botPoints(
                         level, current.config.litCount, botHits, botMisses,
                     )
-                    val ns = score + res.points
-                    val nb = botScore + botRes
-                    val np = perfects + if (res.perfect) 1 else 0
-                    if (round >= 4) onDone(ns, nb, np, 5)
-                    else { score = ns; botScore = nb; perfects = np; phase = "flash"; round++ }
+                    score += res.points
+                    botScore += botRes
+                    if (res.perfect) perfects++
+                    lastResult = res
+                    phase = "reveal"
                 },
                 modifier = Modifier.fillMaxWidth(),
+            )
+            "reveal" -> {
+                val res = lastResult
+                Text(
+                    if (res == null) "" else "+${res.points} · ${res.hits} right · ${res.misses} off",
+                    color = if (res?.perfect == true) MidnightArena.Lime else MidnightArena.Text,
+                    fontWeight = FontWeight.Bold, fontSize = 18.sp,
+                    modifier = Modifier.semantics { contentDescription = "Round result, plus ${res?.points ?: 0} points" },
+                )
+                Spacer(Modifier.height(10.dp))
+                PrimaryCta(
+                    if (round >= 4) "Finish" else "Next",
+                    onClick = {
+                        if (phase != "reveal") return@PrimaryCta
+                        if (round >= 4) onDone(score, botScore, perfects, 5)
+                        else { phase = "flash"; round++ }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            else -> Text(
+                "${current.config.litCount} tiles",
+                color = MidnightArena.Muted, fontWeight = FontWeight.Bold, fontSize = 16.sp,
             )
         }
     }
 }
 
+/**
+ * Pinball Recall — Watch → Call → Reveal.
+ *
+ * Watch: a big glowing ball drops through real Canvas pegs with a trail,
+ * bouncing per peg direction (2.5–4 s). Call: ball + trail hide, entry
+ * marker stays, tap the exit column (pegs dimmed-visible on Easy,
+ * hidden on Standard/Hard — see [PinballTrace.pegsVisibleInCall]).
+ * Reveal: the ball flows again to the exit, pick vs actual marked,
+ * points shown, explicit Next (never auto-advance). Reduced motion:
+ * the full path is drawn statically and Call is an explicit tap.
+ * Scoring / bot roll / difficulty math are exactly as before.
+ */
 @Composable
 private fun PinballPlay(
     tier: Int, seed: Long, bot: BotProfile, paused: Boolean,
@@ -868,17 +975,42 @@ private fun PinballPlay(
     var score by remember { mutableIntStateOf(0) }
     var botScore by remember { mutableIntStateOf(0) }
     var exact by remember { mutableIntStateOf(0) }
-    var phase by remember { mutableStateOf("study") }
+    var phase by remember { mutableStateOf("watch") } // watch | call | reveal
+    var guess by remember { mutableIntStateOf(-1) }
+    var lastPoints by remember { mutableIntStateOf(0) }
+    var progress by remember { mutableFloatStateOf(0f) }
+    var revealTick by remember { mutableIntStateOf(0) }
+    val reducedMotion = LocalReducedMotion.current
     val current = remember(round) { PinballEngine.generate(level, seed, round, difficulty) }
-    val cols = current.config.columns
 
-    LaunchedEffect(round, paused) {
-        if (paused || phase != "study") return@LaunchedEffect
-        delay(current.config.studyMs)
-        phase = "guess"
+    LaunchedEffect(round, phase, revealTick, paused) {
+        if (paused) return@LaunchedEffect
+        when (phase) {
+            "watch" -> {
+                if (reducedMotion) {
+                    progress = 1f // static full path; Call is explicit
+                } else {
+                    progress = 0f
+                    animatePinballFlow(PinballTrace.durationMs(current.config.rows)) { progress = it }
+                    delay(450) // hold on the exit so the landing registers
+                    if (phase == "watch") phase = "call"
+                }
+            }
+            "reveal" -> {
+                if (reducedMotion) progress = 1f
+                else {
+                    progress = 0f
+                    animatePinballFlow(PinballTrace.durationMs(current.config.rows)) { progress = it }
+                }
+            }
+            else -> progress = 0f
+        }
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(
                 "${round + 1}/${PinballEngine.DROPS}", fontFamily = BarlowCondensed,
@@ -886,75 +1018,297 @@ private fun PinballPlay(
             )
             Spacer(Modifier.weight(1f))
             Text(
-                if (phase == "study") "Study pegs ↓${current.entryColumn + 1}" else "Exit column?",
+                when (phase) {
+                    "watch" -> "Watch ↓${current.entryColumn + 1}"
+                    "call" -> "Call exit"
+                    else -> "Exit ${current.exitColumn + 1}"
+                },
                 color = MidnightArena.Lime, fontWeight = FontWeight.Bold, fontSize = 18.sp,
             )
         }
         Spacer(Modifier.height(8.dp))
         RivalScoreHud(
             playerScore = score, rivalScore = botScore, rivalTier = tier,
-            rivalName = bot.name, animate = !LocalReducedMotion.current,
+            rivalName = bot.name, animate = !reducedMotion,
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(14.dp))
-        if (phase == "study") {
-            Row(Modifier.fillMaxWidth(0.9f)) {
-                for (c in 0 until cols) Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    Text(
-                        if (c == current.entryColumn) "▼" else "·",
-                        color = if (c == current.entryColumn) MidnightArena.Lime else MidnightArena.Faint,
-                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
+        PinballBoard(
+            round = current,
+            ballProgress = if (phase == "call") null else progress,
+            pegAlpha = when {
+                phase != "call" -> 1f
+                PinballTrace.pegsVisibleInCall(difficulty, practice = false) -> 0.35f
+                else -> 0f
+            },
+            guessColumn = guess,
+            showExit = phase == "reveal",
+            boardDescription = when (phase) {
+                "watch" -> "Watch the ball drop from column ${current.entryColumn + 1} through the pegs"
+                "call" -> "Ball hidden. Entry column ${current.entryColumn + 1}. Tap an exit column."
+                else -> "Ball exited column ${current.exitColumn + 1}. You picked ${guess + 1}."
+            },
+            onCall = if (phase == "call" && !paused) {
+                { c ->
+                    if (phase == "call") {
+                        val pts = PinballEngine.pointsFor(current, c)
+                        val roll = Random(seed + round * 31L + 7L).nextDouble()
+                        // Row 15: exact = recall² (Easy recall³), off-by-one share 0.35.
+                        val botPts = PinballEngine.botPointsForRoll(roll, bot.memoryRecall, difficulty)
+                        score += pts
+                        botScore += botPts
+                        if (pts == PinballEngine.BASE_POINTS) exact++
+                        guess = c
+                        lastPoints = pts
+                        progress = 0f
+                        phase = "reveal"
+                    }
+                }
+            } else null,
+        )
+        Spacer(Modifier.height(14.dp))
+        when (phase) {
+            "watch" -> SecondaryCta(
+                if (reducedMotion) "Call exit →" else "Call now",
+                onClick = { if (phase == "watch") phase = "call" },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            "call" -> IconNumber(GlyphKind.TARGET, "Tap exit · 120 exact · 40 near", tint = MidnightArena.Faint)
+            else -> {
+                Text(
+                    when {
+                        lastPoints == PinballEngine.BASE_POINTS -> "Exact! +$lastPoints"
+                        lastPoints > 0 -> "Close +$lastPoints · Exit ${current.exitColumn + 1}"
+                        else -> "Exit ${current.exitColumn + 1} · You ${guess + 1} · +0"
+                    },
+                    color = if (lastPoints > 0) MidnightArena.Lime else MidnightArena.Rose,
+                    fontWeight = FontWeight.Bold, fontSize = 19.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    SecondaryCta(
+                        "Replay",
+                        onClick = { if (phase == "reveal") revealTick++ },
+                        modifier = Modifier.weight(1f),
+                    )
+                    PrimaryCta(
+                        if (round >= PinballEngine.DROPS - 1) "Finish" else "Next",
+                        onClick = {
+                            if (phase != "reveal") return@PrimaryCta
+                            if (round >= PinballEngine.DROPS - 1) {
+                                onDone(score, botScore, exact, PinballEngine.DROPS)
+                            } else {
+                                guess = -1
+                                progress = 0f
+                                phase = "watch"
+                                round++
+                            }
+                        },
+                        enabled = progress >= 1f,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth(0.9f)) {
-                for (r in 0 until current.config.rows) {
-                    Row(Modifier.fillMaxWidth()) {
-                        for (c in 0 until cols) {
-                            val peg = current.pegAt(r, c)
-                            Box(Modifier.weight(1f).height(30.dp), contentAlignment = Alignment.Center) {
-                                if (peg != null) Text(
-                                    if (peg.direction > 0) "╲" else "╱",
-                                    color = MidnightArena.Cyan, fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                                )
-                            }
-                        }
-                    }
-                }
+        }
+    }
+}
+
+/** Frame-driven ball-flow animation; [set] receives progress 0..1. */
+internal suspend fun animatePinballFlow(durationMs: Long, set: (Float) -> Unit) {
+    val start = withFrameMillis { it }
+    while (true) {
+        val now = withFrameMillis { it }
+        val fraction = ((now - start).toFloat() / durationMs).coerceIn(0f, 1f)
+        set(fraction)
+        if (fraction >= 1f) break
+    }
+}
+
+/**
+ * Canvas pinball board shared by arena + practice: entry marker, real
+ * pegs (slanted bar + arrowhead per direction), glowing ball + trail,
+ * and the numbered exit slots below. [ballProgress] null hides ball and
+ * trail (Call beat). Exit slots are tappable only when [onCall] is set.
+ */
+@Composable
+internal fun PinballBoard(
+    round: PinballRound,
+    ballProgress: Float?,
+    pegAlpha: Float,
+    guessColumn: Int = -1,
+    showExit: Boolean = false,
+    hintHalf: IntRange? = null,
+    boardDescription: String,
+    onCall: ((Int) -> Unit)? = null,
+) {
+    val cols = round.config.columns
+    val rows = round.config.rows
+    val rowHeight = when {
+        rows <= 4 -> 44.dp
+        rows <= 6 -> 38.dp
+        rows <= 8 -> 34.dp
+        else -> 30.dp
+    }
+    val entryHeight = 34.dp
+    Column(Modifier.fillMaxWidth()) {
+        Canvas(
+            Modifier.fillMaxWidth().height(entryHeight + rowHeight * (rows + 1))
+                .clip(RoundedCornerShape(20.dp))
+                .background(MidnightArena.Card)
+                .border(1.dp, MidnightArena.Border, RoundedCornerShape(20.dp))
+                .semantics { contentDescription = boardDescription },
+        ) {
+            val colW = size.width / cols
+            val rowH = rowHeight.toPx()
+            val entryH = entryHeight.toPx()
+            fun colX(c: Float) = (c + 0.5f) * colW
+            fun rowY(r: Float) = entryH + (r + 0.5f) * rowH
+
+            // Column guides; entry column lit.
+            for (c in 0 until cols) {
+                val isEntry = c == round.entryColumn
+                drawLine(
+                    if (isEntry) MidnightArena.Lime.copy(alpha = 0.20f)
+                    else Color.White.copy(alpha = 0.05f),
+                    Offset(colX(c.toFloat()), entryH * 0.7f),
+                    Offset(colX(c.toFloat()), size.height - rowH * 0.25f),
+                    strokeWidth = if (isEntry) 3f else 1.5f,
+                    cap = StrokeCap.Round,
+                )
             }
-            Spacer(Modifier.height(10.dp))
-            SecondaryCta("Guess now", onClick = { phase = "guess" }, modifier = Modifier.fillMaxWidth())
-        } else {
-            Spacer(Modifier.height(20.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                for (c in 0 until cols) {
-                    Box(
-                        Modifier.weight(1f).height(84.dp).clip(RoundedCornerShape(16.dp))
-                            .background(MidnightArena.Card).border(1.dp, MidnightArena.Border, RoundedCornerShape(16.dp))
-                            .clickable(enabled = !paused) {
-                                val pts = PinballEngine.pointsFor(current, c)
-                                val roll = Random(seed + round * 31L + 7L).nextDouble()
-                                // Row 15: exact = recall² (Easy recall³),
-                                // off-by-one share 0.35.
-                                val botPts = PinballEngine.botPointsForRoll(
-                                    roll, bot.memoryRecall, difficulty,
-                                )
-                                val ns = score + pts; val nb = botScore + botPts
-                                val ne = exact + if (pts == PinballEngine.BASE_POINTS) 1 else 0
-                                if (round >= PinballEngine.DROPS - 1) onDone(ns, nb, ne, PinballEngine.DROPS)
-                                else { score = ns; botScore = nb; exact = ne; phase = "study"; round++ }
+            // Entry marker: glowing chevron that stays through every beat.
+            val entryX = colX(round.entryColumn.toFloat())
+            drawCircle(MidnightArena.Lime.copy(alpha = 0.25f), colW * 0.34f, Offset(entryX, entryH * 0.45f))
+            val chevron = Path().apply {
+                moveTo(entryX - colW * 0.22f, entryH * 0.18f)
+                lineTo(entryX + colW * 0.22f, entryH * 0.18f)
+                lineTo(entryX, entryH * 0.72f)
+                close()
+            }
+            drawPath(chevron, MidnightArena.Lime)
+
+            // Pegs: slanted bar + centre dot + arrowhead at the low end.
+            val ballSegment = if (ballProgress == null) -1
+                else (ballProgress.coerceIn(0f, 1f) * (rows + 1)).toInt()
+            for (peg in round.pegs) {
+                if (pegAlpha <= 0.01f) break
+                val ctr = Offset(colX(peg.col.toFloat()), rowY(peg.row.toFloat()))
+                val hit = ballProgress != null &&
+                    peg.col == round.pathColumns[peg.row] && ballSegment > peg.row
+                val base = if (hit) MidnightArena.Lime else MidnightArena.Cyan
+                if (hit) {
+                    drawCircle(
+                        MidnightArena.Lime.copy(alpha = 0.22f * pegAlpha),
+                        colW * 0.36f, ctr,
+                    )
+                }
+                val len = colW * 0.62f
+                val slope = peg.direction * rowH * 0.34f
+                val lowEnd = ctr + Offset(peg.direction * len / 2f, slope / 2f)
+                drawLine(
+                    base.copy(alpha = pegAlpha),
+                    ctr + Offset(-peg.direction * len / 2f, -slope / 2f),
+                    lowEnd,
+                    strokeWidth = rowH * 0.20f,
+                    cap = StrokeCap.Round,
+                )
+                // Arrowhead: ball leaves toward the low end.
+                drawLine(
+                    base.copy(alpha = pegAlpha), lowEnd,
+                    lowEnd + Offset(-peg.direction * colW * 0.16f, -rowH * 0.04f),
+                    strokeWidth = rowH * 0.13f, cap = StrokeCap.Round,
+                )
+                drawLine(
+                    base.copy(alpha = pegAlpha), lowEnd,
+                    lowEnd + Offset(-peg.direction * colW * 0.03f, -rowH * 0.20f),
+                    strokeWidth = rowH * 0.13f, cap = StrokeCap.Round,
+                )
+                drawCircle(Color.White.copy(alpha = 0.85f * pegAlpha), rowH * 0.09f, ctr)
+            }
+
+            // Trail + big glowing ball.
+            if (ballProgress != null) {
+                val trail = PinballTrace.trailPoints(round, ballProgress)
+                    .map { (r, c) -> Offset(colX(c), rowY(r)) }
+                for (i in 1 until trail.size) {
+                    val fade = i.toFloat() / trail.size.coerceAtLeast(1)
+                    drawLine(
+                        MidnightArena.Cyan.copy(alpha = 0.25f + 0.65f * fade),
+                        trail[i - 1], trail[i],
+                        strokeWidth = colW * 0.11f, cap = StrokeCap.Round,
+                    )
+                }
+                val (ballRow, ballCol) = PinballTrace.ballPosition(round, ballProgress)
+                val ball = Offset(colX(ballCol), rowY(ballRow))
+                drawCircle(MidnightArena.Cyan.copy(alpha = 0.32f), colW * 0.38f, ball)
+                drawCircle(Color.White, colW * 0.21f, ball)
+                drawCircle(
+                    MidnightArena.Cyan, colW * 0.21f, ball,
+                    style = Stroke(width = colW * 0.06f),
+                )
+                drawCircle(
+                    MidnightArena.Cyan.copy(alpha = 0.55f), colW * 0.07f,
+                    ball + Offset(-colW * 0.07f, -colW * 0.07f),
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            for (c in 0 until cols) {
+                val isExit = showExit && c == round.exitColumn
+                val isGuess = c == guessColumn
+                val wrongGuess = showExit && isGuess && c != round.exitColumn
+                val inHintHalf = hintHalf != null && c in hintHalf
+                Box(
+                    Modifier.weight(1f).height(56.dp).clip(RoundedCornerShape(14.dp))
+                        .background(
+                            when {
+                                isExit -> MidnightArena.Lime.copy(alpha = 0.35f)
+                                wrongGuess -> MidnightArena.Rose.copy(alpha = 0.30f)
+                                inHintHalf -> MidnightArena.Gold.copy(alpha = 0.18f)
+                                else -> MidnightArena.Card
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
+                        )
+                        .border(
+                            if (isExit || wrongGuess || inHintHalf) 2.dp else 1.dp,
+                            when {
+                                isExit -> MidnightArena.Lime
+                                wrongGuess -> MidnightArena.Rose
+                                inHintHalf -> MidnightArena.Gold
+                                else -> MidnightArena.Border
+                            },
+                            RoundedCornerShape(14.dp),
+                        )
+                        .clickable(enabled = onCall != null, role = Role.Button) { onCall?.invoke(c) }
+                        .semantics {
+                            contentDescription = "Exit column ${c + 1}" + when {
+                                isExit && isGuess -> ", your pick, correct"
+                                isExit -> ", actual exit"
+                                wrongGuess -> ", your pick, wrong"
+                                inHintHalf -> ", hinted half"
+                                else -> ""
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            "${c + 1}", fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                            fontSize = 30.sp, color = MidnightArena.Text,
+                            when {
+                                isExit -> "✓"
+                                wrongGuess -> "✕"
+                                else -> " "
+                            },
+                            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+                            color = if (isExit) MidnightArena.Lime else MidnightArena.Rose,
+                        )
+                        Text(
+                            "${c + 1}", fontFamily = BarlowCondensed,
+                            fontWeight = FontWeight.Bold, fontSize = 24.sp,
+                            color = if (isExit) MidnightArena.Lime else MidnightArena.Text,
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            IconNumber(GlyphKind.TARGET, "120 · near 40", tint = MidnightArena.Faint)
         }
     }
 }
@@ -973,16 +1327,28 @@ private fun AnzanPlay(
     var correct by remember { mutableIntStateOf(0) }
     var flashIndex by remember { mutableIntStateOf(-1) }
     var input by remember { mutableStateOf("") }
+    // Reveal beat after submit (bug hunt: rounds used to advance instantly
+    // with no correct/total feedback). Non-null = showing reveal, Next only.
+    var reveal by remember { mutableStateOf<Triple<Boolean, Int, Int>?>(null) }
     val current = rounds[round.coerceAtMost(2)]
+    val reducedMotion = LocalReducedMotion.current
+    val pausedState = rememberUpdatedState(paused)
 
-    LaunchedEffect(round, paused) {
-        if (paused || flashIndex == -3) return@LaunchedEffect
-        input = ""; flashIndex = -1
+    LaunchedEffect(round) {
+        input = ""; flashIndex = -1; reveal = null
+        // Pause freezes the flash in place instead of restarting it on
+        // resume (restart was a free replay of numbers already seen).
+        suspend fun waitWhilePaused() { while (pausedState.value) delay(80) }
+        waitWhilePaused()
         delay(550)
-        val gapMs = (current.config.intervalMs / 5).coerceIn(100L, 180L)
+        // Reduced motion: slower flashes, same memory task.
+        val intervalMs = if (reducedMotion) current.config.intervalMs * 3 / 2
+            else current.config.intervalMs
+        val gapMs = (intervalMs / 5).coerceIn(100L, 220L)
         for (i in current.numbers.indices) {
+            waitWhilePaused()
             flashIndex = i
-            delay(current.config.intervalMs)
+            delay(intervalMs)
             flashIndex = -2
             delay(gapMs)
         }
@@ -990,6 +1356,7 @@ private fun AnzanPlay(
     }
 
     fun submitSum() {
+        if (reveal != null) return // double-tap guard
         val guessed = input.toIntOrNull() ?: return
         val isCorrect = guessed == current.sum
         val pts = AnzanEngine.pointsFor(current, isCorrect)
@@ -997,15 +1364,14 @@ private fun AnzanPlay(
         val botCorrect = Random(seed + round * 53L).nextDouble() <
             AnzanEngine.botRoundProbability(bot.accuracy)
         val botPts = AnzanEngine.pointsFor(current, botCorrect)
-        val ns = score + pts
-        val nb = botScore + botPts
-        val nc = correct + if (isCorrect) 1 else 0
-        if (round >= 2) {
-            onDone(ns, nb, nc, 3)
-        } else {
-            score = ns; botScore = nb; correct = nc
-            flashIndex = -1; input = ""; round++
-        }
+        score += pts; botScore += botPts
+        if (isCorrect) correct++
+        reveal = Triple(isCorrect, pts, botPts)
+    }
+
+    fun nextRound() {
+        if (round >= 2) onDone(score, botScore, correct, 3)
+        else { flashIndex = -1; input = ""; round++ }
     }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1032,12 +1398,15 @@ private fun AnzanPlay(
         ) {
             Text(
                 when {
+                    reveal != null -> "${current.sum}"
                     flashedValue != null -> if (flashedValue < 0) "−${abs(flashedValue)}" else "$flashedValue"
                     flashIndex == -3 -> if (input.isEmpty()) "Total = ?" else input
                     else -> "·"
                 },
                 fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 80.sp,
                 color = when {
+                    reveal != null && reveal!!.first -> MidnightArena.Lime
+                    reveal != null -> MidnightArena.Rose
                     flashedValue != null && flashedValue < 0 -> MidnightArena.Rose
                     flashedValue != null -> MidnightArena.Lime
                     else -> MidnightArena.Text
@@ -1045,7 +1414,31 @@ private fun AnzanPlay(
             )
         }
         Spacer(Modifier.height(14.dp))
-        if (flashIndex == -3) {
+        if (reveal != null) {
+            val (isCorrect, pts, botPts) = reveal!!
+            Text(
+                current.numbers.joinToString(" + ") { if (it < 0) "−${abs(it)}" else "$it" } +
+                    " = ${current.sum}",
+                color = MidnightArena.Muted, fontWeight = FontWeight.Bold, fontSize = 18.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (isCorrect) "✓ +$pts" else "✗ You said $input · +$pts",
+                color = if (isCorrect) MidnightArena.Lime else MidnightArena.Rose,
+                fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold, fontSize = 30.sp,
+            )
+            Text(
+                "${bot.name} +$botPts",
+                color = MidnightArena.Muted, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+            )
+            Spacer(Modifier.height(14.dp))
+            PrimaryCta(
+                text = if (round >= 2) "Finish" else "Next",
+                onClick = { nextRound() },
+                enabled = !paused,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (flashIndex == -3) {
             PrimaryCta(
                 text = "Submit",
                 onClick = { submitSum() },
@@ -1064,6 +1457,20 @@ private fun AnzanPlay(
     }
 }
 
+/**
+ * Hex bout scores (player to bot). The move-count term is capped below
+ * the 300 win base: on an 11×11 board a long game passes 75 moves, where
+ * uncapped `moves * 4` would tie or outscore the winner and the shared
+ * finish() score comparison would record a win as draw/loss (and a loss
+ * as a draw).
+ */
+internal fun hexBoutScores(won: Boolean, moves: Int): Pair<Int, Int> =
+    if (won) {
+        (300 + maxOf(0, 200 - moves * 4)) to (moves * 4).coerceAtMost(299)
+    } else {
+        (moves * 4).coerceAtMost(299) to 300
+    }
+
 @Composable
 private fun HexPlay(tier: Int, seed: Long, bot: BotProfile, paused: Boolean, difficulty: BoutDifficulty, onDone: (Boolean, Int) -> Unit) {
     val size = HexEngine.boardSizeForTier(tier, difficulty) // row 10: tier 1 / Easy ≤3 → 5×5
@@ -1072,11 +1479,11 @@ private fun HexPlay(tier: Int, seed: Long, bot: BotProfile, paused: Boolean, dif
     var moves by remember { mutableIntStateOf(0) }
     var swapNotice by remember { mutableStateOf(false) }
 
-    fun afterMove(next: HexState) {
+    fun afterMove(next: HexState, totalMoves: Int) {
         state = next
         when (next.winner) {
-            HexPlayer.FIRST -> onDone(true, moves + 1)
-            HexPlayer.SECOND -> onDone(false, moves + 1)
+            HexPlayer.FIRST -> onDone(true, totalMoves)
+            HexPlayer.SECOND -> onDone(false, totalMoves)
             null -> {
                 if (next.toMove == HexPlayer.SECOND) {
                     thinking = true
@@ -1091,8 +1498,9 @@ private fun HexPlay(tier: Int, seed: Long, bot: BotProfile, paused: Boolean, dif
             val move = HexEngine.chooseMove(state, bot, seed + moves * 131L)
             if (move is HexMove.Swap) swapNotice = true
             thinking = false
-            moves++
-            afterMove(HexEngine.applyMove(state, move))
+            val totalMoves = moves + 1
+            moves = totalMoves
+            afterMove(HexEngine.applyMove(state, move), totalMoves)
         }
     }
 
@@ -1126,7 +1534,9 @@ private fun HexPlay(tier: Int, seed: Long, bot: BotProfile, paused: Boolean, dif
             val gap = 2.dp
             val totalCellsEquivalent = size + (size - 1) * 0.48f
             val available = maxWidth - gap * (size - 1)
-            val cellSize = (available / totalCellsEquivalent).coerceIn(18.dp, 40.dp)
+            // Floor below 18dp: an 18dp floor overflows narrow screens
+            // at 11×11 and clips the right-hand cells.
+            val cellSize = (available / totalCellsEquivalent).coerceIn(12.dp, 40.dp)
             val rowStep = cellSize * 0.48f
             Column(verticalArrangement = Arrangement.spacedBy(gap)) {
                 for (r in 0 until size) {
@@ -1153,8 +1563,9 @@ private fun HexPlay(tier: Int, seed: Long, bot: BotProfile, paused: Boolean, dif
                                             cell == HexCell.EMPTY && state.toMove == HexPlayer.FIRST,
                                     ) {
                                         swapNotice = false
-                                        moves++
-                                        afterMove(HexEngine.applyMove(state, HexMove.Place(i)))
+                                        val totalMoves = moves + 1
+                                        moves = totalMoves
+                                        afterMove(HexEngine.applyMove(state, HexMove.Place(i)), totalMoves)
                                     },
                             )
                         }

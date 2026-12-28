@@ -38,6 +38,7 @@ import com.imkks.pidangal.games.drills.*
 import com.imkks.pidangal.games.puzzle.SudokuEngine
 import com.imkks.pidangal.games.seedhi.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,10 +99,24 @@ internal fun SeedhiScreen(
         if (id !in locallySeenHowTo) locallySeenHowTo = locallySeenHowTo + id
         onHowToSeen(id)
     }
+    // Once-only solve/skip per play session (double-tap safe) and a
+    // serialized write queue so hint/solve/skip/undo persistence can
+    // never land out of order (e.g. undo overwritten by the skip write).
+    val playGate = remember { SeedhiPlaySessionGate() }
+    val replayGate = remember { SeedhiPlaySessionGate() }
+    var writeJob by remember { mutableStateOf<Job?>(null) }
+    fun enqueueWrite(block: suspend () -> Unit) {
+        val previous = writeJob
+        writeJob = scope.launch {
+            previous?.join()
+            block()
+        }
+    }
     fun startPlay() {
         message = ""
         completion = null
         lastSkip = null
+        playGate.begin()
         playing = true
     }
     // Dialogs are emitted before the early returns below so the "?" sheet
@@ -139,13 +154,16 @@ internal fun SeedhiScreen(
     }
     if (replayDef != null) {
         val activeReplay = replayDef!!
+        LaunchedEffect(activeReplay.level, replayPuzzleIdx) { replayGate.begin() }
         SeedhiReplayPlay(
             def = activeReplay,
             puzzleIdx = replayPuzzleIdx,
             onBack = { replayDef = null },
             onHowTo = { manualHowTo = activeReplay.type },
             onSolved = {
-                if (replayPuzzleIdx + 1 >= activeReplay.puzzles) {
+                if (!replayGate.tryHandle()) {
+                    // Double-tap Next / solve re-fire: advance once only.
+                } else if (replayPuzzleIdx + 1 >= activeReplay.puzzles) {
                     message = "Level ${activeReplay.level} replayed ✓"
                     replayDef = null
                 } else {
@@ -161,10 +179,11 @@ internal fun SeedhiScreen(
             onBack = { playing = false },
             onHowTo = { manualHowTo = def.type },
             onSolved = {
+                if (playGate.tryHandle()) {
                 val res = SeedhiLadder.onSolve(state, today)
                 localState = res.state
                 lastSkip = null
-                scope.launch {
+                enqueueWrite {
                     val todayKey = DateKeys.today()
                     repo.updateSeedhi(res.state.toProgress())
                     repo.awardXp(res.xpKey, res.xpAwarded, "seedhi", null)
@@ -177,7 +196,10 @@ internal fun SeedhiScreen(
                         )
                         if (earned > 0) {
                             localPies += earned
-                            completion = completion?.copy(pies = completion!!.pies + earned)
+                            val card = completion
+                            if (card != null && card.level == state.level) {
+                                completion = card.copy(pies = card.pies + earned)
+                            }
                         }
                     }
                     if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
@@ -191,33 +213,43 @@ internal fun SeedhiScreen(
                 )
                 message = ""
                 playing = false
+                }
             },
             onSkip = {
                 val res = SeedhiLadder.onSkip(state, today, localPies)
-                if (res.accepted) {
+                if (res.accepted && playGate.tryHandle()) {
                     val spendKey = "seedhi:skip:${state.level}:${state.puzzleIdx}:${System.currentTimeMillis()}"
                     localState = res.state
                     localPies -= res.piesSpent
                     lastSkip = if (!res.clubCompleted) res else null
                     lastSkipSpendKey = spendKey
-                    scope.launch {
+                    enqueueWrite {
                         if (res.piesSpent > 0) repo.spendPies(spendKey, res.piesSpent, "seedhi_skip", null)
                         repo.updateSeedhi(res.state.toProgress())
                         if (res.piesKey != null) repo.awardPies(res.piesKey, res.piesAwarded, "seedhi_club", null)
                     }
                     message = if (res.freeSkip) "Skipped · free" else "Skipped · −${res.piesSpent} Pies"
                     playing = false
+                    true
+                } else if (res.accepted) {
+                    true // repeat tap after the skip already handled
                 } else {
                     message = "Not enough Pies"
+                    false
                 }
             },
             onHint = {
+                // A hint tap queued behind the solving/skip tap must not
+                // charge the NEXT puzzle (state has already advanced).
+                if (playGate.isHandled()) {
+                    false
+                } else {
                 val res = SeedhiLadder.onHint(localState, localPies)
                 if (res.accepted) {
                     val hintIdx = localState.hintsUsed
                     localState = res.state
                     localPies -= res.piesSpent
-                    scope.launch {
+                    enqueueWrite {
                         if (res.piesSpent > 0) repo.spendPies(
                             "seedhi:hint:${state.level}:${state.puzzleIdx}:$hintIdx",
                             res.piesSpent, "seedhi_hint", null,
@@ -228,6 +260,7 @@ internal fun SeedhiScreen(
                 } else {
                     message = "Not enough Pies"
                     false
+                }
                 }
             },
         )
@@ -342,7 +375,7 @@ internal fun SeedhiScreen(
                                 localPies += undoable.piesSpent
                                 val refundKey = "seedhi:skip-undo:$lastSkipSpendKey"
                                 lastSkip = null
-                                scope.launch {
+                                enqueueWrite {
                                     repo.updateSeedhi(undoable.previousState.toProgress())
                                     if (undoable.piesSpent > 0) {
                                         repo.awardPies(refundKey, undoable.piesSpent, "seedhi_skip_undo", null)
@@ -593,7 +626,7 @@ internal fun SeedhiScreen(
 private fun SeedhiPlay(
     state: SeedhiState, pies: Int, settings: PiSettings,
     onBack: () -> Unit, onHowTo: () -> Unit,
-    onSolved: () -> Unit, onSkip: () -> Unit, onHint: () -> Boolean,
+    onSolved: () -> Unit, onSkip: () -> Boolean, onHint: () -> Boolean,
 ) {
     BackHandler(onBack = onBack)
     val def = SeedhiLadder.levelDef(state.level)
@@ -651,7 +684,11 @@ private fun SeedhiPlay(
             CoinActionButton(
                 label = "Skip", kind = GlyphKind.BOLT,
                 cost = SeedhiLadder.nextSkipCost(state, LocalDate.now()),
-                onClick = onSkip,
+                onClick = {
+                    // Insufficient Pies must say so here, in the puzzle —
+                    // the ladder screen's message is not visible from here.
+                    if (!onSkip()) feedback = "Not enough Pies"
+                },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -742,18 +779,27 @@ private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved:
     }
     var queens by remember(seed) { mutableStateOf<Set<Cell>>(emptySet()) }
     var hinted by remember(seed) { mutableStateOf<Set<Cell>>(emptySet()) }
+    var appliedHints by remember(seed) { mutableIntStateOf(0) }
+    var solvedFired by remember(seed) { mutableStateOf(false) }
+    fun fireSolved() {
+        if (!solvedFired) { solvedFired = true; onSolved() }
+    }
+    // Apply every paid hint, including taps made while the puzzle was
+    // still generating (they collapse into one effect run on load).
     LaunchedEffect(hintTick) {
-        if (hintTick > 0) {
-            val wrong = active.wrongQueens(queens)
-            if (wrong.isNotEmpty()) {
-                queens = queens - wrong.first()
-            }
-            active.hintCell(queens)?.let { target ->
+        while (appliedHints < hintTick && !solvedFired) {
+            appliedHints++
+            var next = queens
+            val wrong = active.wrongQueens(next)
+            if (wrong.isNotEmpty()) next = next - wrong.first()
+            active.hintCell(next)?.let { target ->
                 hinted = hinted + target
-                val next = queens + target
-                queens = next
-                if (active.check(next).isSolved) onSolved()
+                next = next + target
             }
+            queens = next
+            // Removing the last wrong queen can itself solve the board
+            // (hintCell then returns null) — still advance.
+            if (active.check(next).isSolved) fireSolved()
         }
     }
     val check = active.check(queens)
@@ -780,10 +826,19 @@ private fun QueensPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved:
                                     },
                                     RoundedCornerShape(10.dp),
                                 )
-                                .clickable {
+                                .clickable(role = Role.Button) {
                                     val next = if (cell in queens) queens - cell else queens + cell
                                     queens = next
-                                    if (active.check(next).isSolved) onSolved()
+                                    if (active.check(next).isSolved) fireSolved()
+                                }
+                                .semantics {
+                                    contentDescription = "Queens row ${r + 1} column ${c + 1}, " +
+                                        "colour ${active.regionAt(cell) + 1}" + when {
+                                            isConflict -> ", queen, conflict"
+                                            cell in queens -> ", queen"
+                                            cell in hinted -> ", hinted"
+                                            else -> ""
+                                        }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -819,14 +874,20 @@ private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: 
         return
     }
     var grid by remember(seed) { mutableStateOf(active.startGrid()) }
+    var appliedHints by remember(seed) { mutableIntStateOf(0) }
+    var solvedFired by remember(seed) { mutableStateOf(false) }
+    fun fireSolved() {
+        if (!solvedFired) { solvedFired = true; onSolved() }
+    }
     LaunchedEffect(hintTick) {
-        if (hintTick > 0) {
+        while (appliedHints < hintTick && !solvedFired) {
+            appliedHints++
             active.hintCell(grid)?.let { (cell, symbol) ->
                 val nextGrid = grid.mapIndexed { rr, row ->
                     row.mapIndexed { cc, v -> if (rr == cell.row && cc == cell.col) symbol else v }
                 }
                 grid = nextGrid
-                if (active.check(nextGrid).isSolved) onSolved()
+                if (active.check(nextGrid).isSolved) fireSolved()
             }
         }
     }
@@ -871,7 +932,15 @@ private fun TangoPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: 
                                                 row.mapIndexed { cc, old -> if (rr == r && cc == c) next else old }
                                             }
                                             grid = nextGrid
-                                            if (active.check(nextGrid).isSolved) onSolved()
+                                            if (active.check(nextGrid).isSolved) fireSolved()
+                                        }
+                                        .semantics {
+                                            contentDescription = "Tango row ${r + 1} column ${c + 1}" + when {
+                                                given -> ", given ${if (v == TangoCell.SUN) "sun" else "moon"}"
+                                                v == TangoCell.SUN -> ", sun"
+                                                v == TangoCell.MOON -> ", moon"
+                                                else -> ", empty"
+                                            } + if (conflict) ", conflict" else ""
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -955,8 +1024,14 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
         return
     }
     var path by remember(seed) { mutableStateOf(listOf(active.startCell)) }
+    var appliedHints by remember(seed) { mutableIntStateOf(0) }
+    var solvedFired by remember(seed) { mutableStateOf(false) }
+    fun fireSolved() {
+        if (!solvedFired) { solvedFired = true; onSolved() }
+    }
     LaunchedEffect(hintTick) {
-        if (hintTick > 0) {
+        while (appliedHints < hintTick && !solvedFired) {
+            appliedHints++
             val directNext = active.hintNext(path)
             val nextPath = if (directNext != null) {
                 path + directNext
@@ -971,7 +1046,7 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
                 if (step != null) base + step else base
             }
             path = nextPath
-            if (active.check(nextPath).isSolved) onSolved()
+            if (active.check(nextPath).isSolved) fireSolved()
         }
     }
     val check = active.check(path)
@@ -1008,8 +1083,18 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
                                         adjacent && cell !in path -> {
                                             val next = path + cell
                                             path = next
-                                            if (active.check(next).isSolved) onSolved()
+                                            if (active.check(next).isSolved) fireSolved()
                                         }
+                                    }
+                                }
+                                .semantics {
+                                    contentDescription = "Zip row ${r + 1} column ${c + 1}" + when {
+                                        wp != null -> ", waypoint $wp"
+                                        else -> ""
+                                    } + when {
+                                        isHead -> ", path head"
+                                        inPath -> ", in path"
+                                        else -> ""
                                     }
                                 },
                             contentAlignment = Alignment.Center,
@@ -1027,9 +1112,16 @@ private fun ZipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: ()
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER) "Out of order — undo"
-                else "${path.size}/${active.cellCount}",
-                color = if (check.problem != null) MidnightArena.Rose else MidnightArena.Muted,
+                when {
+                    check.problem == ZipProblem.WAYPOINT_OUT_OF_ORDER -> "Out of order — undo"
+                    active.isDeadEnd(path) -> "Dead end — undo"
+                    else -> "${path.size}/${active.cellCount}"
+                },
+                color = if (check.problem != null || active.isDeadEnd(path)) {
+                    MidnightArena.Rose
+                } else {
+                    MidnightArena.Muted
+                },
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -1058,15 +1150,22 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
     }
     val n = size.size
     var grid by remember(seed) { mutableStateOf(active.givens) }
-    var selected by remember(seed) { mutableIntStateOf(-1) }
+    // Preselect the first blank so digit taps work immediately.
+    var selected by remember(seed) { mutableIntStateOf(active.givens.indexOfFirst { it == 0 }) }
+    var appliedHints by remember(seed) { mutableIntStateOf(0) }
+    var solvedFired by remember(seed) { mutableStateOf(false) }
+    fun fireSolved() {
+        if (!solvedFired) { solvedFired = true; onSolved() }
+    }
     val conflicts = remember(grid) { SudokuEngine.conflicts(grid, size) }
     LaunchedEffect(hintTick) {
-        if (hintTick > 0) {
+        while (appliedHints < hintTick && !solvedFired) {
+            appliedHints++
             val target = grid.indices.firstOrNull { grid[it] != active.solution[it] }
             if (target != null) {
                 val next = grid.toMutableList().also { it[target] = active.solution[target] }
                 grid = next
-                if (SudokuEngine.isSolved(next, size)) onSolved()
+                if (SudokuEngine.isSolved(next, size)) fireSolved()
             }
         }
     }
@@ -1103,7 +1202,14 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
                                     },
                                     RoundedCornerShape(10.dp),
                                 )
-                                .clickable { if (!given) selected = i },
+                                .clickable(role = Role.Button) { if (!given) selected = i }
+                                .semantics {
+                                    contentDescription = "Sudoku row ${r + 1} column ${c + 1}" + when {
+                                        given -> ", given ${grid[i]}"
+                                        grid[i] != 0 -> ", ${grid[i]}"
+                                        else -> ", empty"
+                                    } + if (isConflict) ", conflict" else ""
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                             if (grid[i] != 0) Text(
@@ -1130,7 +1236,7 @@ private fun SudokuMiniPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSol
                             if (selected >= 0) {
                                 val next = grid.toMutableList().also { it[selected] = d }
                                 grid = next
-                                if (SudokuEngine.isSolved(next, size)) onSolved()
+                                if (SudokuEngine.isSolved(next, size)) fireSolved()
                             }
                         },
                     contentAlignment = Alignment.Center,
@@ -1163,10 +1269,18 @@ private fun FlipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: (
     var hintedPair by remember(seed) { mutableStateOf<Set<Int>>(emptySet()) }
     val symbols = listOf("π", "★", "◆", "●", "▲", "■", "♥", "♠", "♣", "♦", "✿", "☀")
 
+    var appliedHints by remember(seed) { mutableIntStateOf(0) }
+    var solvedFired by remember(seed) { mutableStateOf(false) }
+    fun fireSolved() {
+        if (!solvedFired) { solvedFired = true; onSolved() }
+    }
     LaunchedEffect(hintTick) {
-        if (hintTick > 0) {
-            game.hintPair()?.let { (a, b) ->
-                hintedPair = setOf(a, b)
+        while (appliedHints < hintTick && !solvedFired) {
+            appliedHints++
+            // Repeat hints reveal a NEW pair, never re-charge the same one.
+            val hintedSymbols = hintedPair.map { game.deck[it] }.toSet()
+            game.hintPair(hintedSymbols)?.let { (a, b) ->
+                hintedPair = hintedPair + a + b
             }
         }
     }
@@ -1205,8 +1319,18 @@ private fun FlipPlay(def: SeedhiLevelDef, seed: Long, hintTick: Int, onSolved: (
                                             hintedPair = hintedPair.filterNot { game.isMatched(it) }.toSet()
                                         }
                                         tick++
-                                        if (game.isWon) onSolved()
+                                        // Only the winning flip advances; taps on a
+                                        // won board (IGNORED_WON) must not re-fire.
+                                        if (outcome == FlipOutcome.WON) fireSolved()
                                         else if (outcome == FlipOutcome.MISMATCH) busy = true
+                                    }
+                                    .semantics {
+                                        contentDescription = "Card row ${r + 1} column ${c + 1}" + when {
+                                            game.isMatched(i) -> ", matched"
+                                            faceUp -> ", face up"
+                                            isHinted -> ", hinted pair"
+                                            else -> ", face down"
+                                        }
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1521,7 +1645,11 @@ private fun DrillPlay(
     family: DrillFamily, difficulty: Int, mode: DrillMode, settings: PiSettings,
     onBack: () -> Unit, onDone: (DrillSummary, List<DrillAnswerRecord>, Long) -> Unit,
 ) {
-    BackHandler(onBack = onBack)
+    var showQuit by remember { mutableStateOf(false) }
+    BackHandler {
+        // Quitting mid-set discards it; confirm instead of vanishing.
+        if (showQuit) showQuit = false else showQuit = true
+    }
     val session = remember(family, difficulty, mode) {
         DrillSession(DrillConfig(family, difficulty, mode, System.nanoTime()))
     }
@@ -1530,6 +1658,7 @@ private fun DrillPlay(
     var tick by remember { mutableIntStateOf(0) }
     var wrongTick by remember { mutableIntStateOf(0) }
     var completed by remember { mutableStateOf(false) }
+    var wrongFeedback by remember { mutableStateOf("") }
     val sfx = rememberSfxPlayer(enabled = settings.soundOn)
     val haptics = rememberArenaHaptics(enabled = settings.hapticsOn)
 
@@ -1540,7 +1669,8 @@ private fun DrillPlay(
         onDone(session.summary(), session.answers, elapsed)
     }
 
-    LaunchedEffect(mode) {
+    LaunchedEffect(mode, showQuit) {
+        if (showQuit) return@LaunchedEffect
         var last = System.nanoTime()
         while (!completed) {
             delay(50)
@@ -1563,8 +1693,13 @@ private fun DrillPlay(
             if (session.isFinished) finishDrill()
             return
         }
-        if (verdict.correct) { sfx.correct(); haptics.correct() }
-        else { wrongTick++; sfx.wrong(); haptics.wrong() }
+        if (verdict.correct) { wrongFeedback = ""; sfx.correct(); haptics.correct() }
+        else {
+            // Stays up until the next answer (shake alone is 120 ms and
+            // absent under reduced motion); drills are for learning.
+            wrongFeedback = wrongAnswerFeedback(verdict.correctAnswer)
+            wrongTick++; sfx.wrong(); haptics.wrong()
+        }
         input = ""; tick++
         if (session.isFinished) finishDrill()
     }
@@ -1581,10 +1716,11 @@ private fun DrillPlay(
         }
     }
 
+    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 720
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
+            IconButton(onClick = { showQuit = true }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = MidnightArena.Text) }
             Column(Modifier.weight(1f)) {
                 Text(family.displayName, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = MidnightArena.Text)
                 Text(subtitle, color = MidnightArena.Muted, fontSize = 13.sp)
@@ -1600,13 +1736,14 @@ private fun DrillPlay(
         Spacer(Modifier.weight(1f))
         key(tick) {
             Text(
-                q.text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                fontSize = if (q.text.length > 22) 38.sp else if (q.text.length > 14) 48.sp else 68.sp,
+                if (showQuit) "Paused" else q.text,
+                fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                fontSize = if (q.text.length > 22) 38.sp else if (q.text.length > 14) 48.sp else if (compact) 56.sp else 68.sp,
                 color = MidnightArena.Text,
                 modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
             )
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(if (compact) 8.dp else 18.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
@@ -1617,6 +1754,9 @@ private fun DrillPlay(
                     .border(1.dp, MidnightArena.Border, RoundedCornerShape(16.dp))
                     .clickable(role = Role.Button) {
                         input = if (input.startsWith("-")) input.drop(1) else "-$input"
+                        if (!needsExplicitSubmit && shouldAutoSubmitDrill(input, q.answer)) {
+                            input.toIntOrNull()?.let { submitAnswer(it) }
+                        }
                     }
                     .semantics { contentDescription = "Toggle negative sign" },
                 contentAlignment = Alignment.Center,
@@ -1625,7 +1765,7 @@ private fun DrillPlay(
             }
             Spacer(Modifier.width(12.dp))
             Box(
-                Modifier.width(210.dp).height(72.dp)
+                Modifier.width(210.dp).height(if (compact) 60.dp else 72.dp)
                     .clip(RoundedCornerShape(24.dp)).background(MidnightArena.Card)
                     .border(1.5.dp, MidnightArena.Lime.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
                     .shake(wrongTick),
@@ -1637,6 +1777,12 @@ private fun DrillPlay(
                 )
             }
             Spacer(Modifier.width(64.dp))
+        }
+        Box(Modifier.fillMaxWidth().height(30.dp), contentAlignment = Alignment.Center) {
+            if (wrongFeedback.isNotEmpty()) {
+                Text(wrongFeedback, color = MidnightArena.Rose,
+                    fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
         }
         if (needsExplicitSubmit) {
             Spacer(Modifier.height(10.dp))
@@ -1650,20 +1796,35 @@ private fun DrillPlay(
         Spacer(Modifier.weight(1f))
         NumericKeypad(
             onDigit = { d ->
-                input = (input + d).take(7)
-                if (!needsExplicitSubmit) {
-                    val v = input.toIntOrNull()
-                    val digits = input.removePrefix("-")
-                    val answerDigits = q.answer.toString().removePrefix("-")
-                    if (v != null && (v == q.answer || digits.length >= answerDigits.length)) {
-                        submitAnswer(v)
-                    }
+                input = appendAnswerDigit(input, d, maxLength = 7)
+                if (!needsExplicitSubmit && shouldAutoSubmitDrill(input, q.answer)) {
+                    input.toIntOrNull()?.let { submitAnswer(it) }
                 }
             },
             onClear = { input = "" }, onBackspace = { input = input.dropLast(1) },
+            enabled = !showQuit,
             hapticsEnabled = settings.hapticsOn,
+            keyHeight = if (compact) 64.dp else 68.dp,
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
+    }
+    if (showQuit) {
+        AlertDialog(
+            onDismissRequest = { showQuit = false },
+            containerColor = MidnightArena.Elevated,
+            title = { Text("Quit set?", color = MidnightArena.Text, fontWeight = FontWeight.Bold) },
+            text = { Text("Progress in this set is lost.", color = MidnightArena.Muted) },
+            confirmButton = {
+                TextButton(onClick = { showQuit = false; onBack() }) {
+                    Text("Quit", color = MidnightArena.Rose, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuit = false }) {
+                    Text("Keep going", color = MidnightArena.Lime)
+                }
+            },
+        )
     }
 }
 

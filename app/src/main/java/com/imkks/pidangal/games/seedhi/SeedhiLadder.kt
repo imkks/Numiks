@@ -163,6 +163,33 @@ data class SeedhiHintResult(
     val piesSpent: Int,
 )
 
+/**
+ * Once-only gate for one ladder play session: the first solve/skip
+ * handles, repeats (double-tap, board re-firing onSolved while it
+ * unmounts) are ignored. Without this a double Skip spends Pies twice
+ * (its ledger key carries a timestamp) and a double solve bumps the
+ * daily quest twice (quest progress is not idempotency-keyed).
+ * [begin] starts a fresh session for the next puzzle played.
+ */
+class SeedhiPlaySessionGate {
+    private var session = 0
+    private var handledSession = -1
+
+    fun begin() {
+        session++
+    }
+
+    /** True once the current session's solve/skip has handled. */
+    fun isHandled(): Boolean = handledSession == session
+
+    /** True exactly once per [begin] session. */
+    fun tryHandle(): Boolean {
+        if (handledSession == session) return false
+        handledSession = session
+        return true
+    }
+}
+
 object SeedhiLadder {
 
     const val LEVELS_PER_CLUB = 10

@@ -75,7 +75,8 @@ sealed interface Screen {
         val difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
     ) : Screen
     data class Result(val bout: BoutOutcome) : Screen
-    data object Drills : Screen
+    /** [fromGames]: entered via the all-games index, so back lands on Games. */
+    data class Drills(val fromGames: Boolean = false) : Screen
     /**
      * Solo practice for [game] (Arena id or Seedhi type). [origin] is the
      * exact screen exit returns to: Games tab, game detail, Seedhi tab or
@@ -86,6 +87,10 @@ sealed interface Screen {
 
 /** Tab a game detail returns to: Games when entered from Games/rail, else Play. */
 internal fun detailBackTab(fromGames: Boolean): Tab =
+    if (fromGames) Tab.GAMES else Tab.PLAY
+
+/** Tab Drills returns to: Games from the all-games index, else Play. */
+internal fun drillsBackTab(fromGames: Boolean): Tab =
     if (fromGames) Tab.GAMES else Tab.PLAY
 
 // PRACTICE-DISPATCH-BEGIN
@@ -260,14 +265,14 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
     }
     val ratingsByScope = remember(allRatings) { allRatings.associateBy { it.scope } }
     // Row 4 + easy variety: category difficulty is seeded/capped from the
-    // overall rating (never a fresh 1200 ambush), then the chosen
-    // difficulty caps/lifts the content rating.
+    // overall rating (never a fresh 1200 ambush). Return the RAW base:
+    // every engine/shape helper applies difficulty.contentRating itself,
+    // so lifting here too double-applied Hard's +200 (bug hunt 2026-12-27).
     fun difficultyRatingFor(gameType: String): Int {
         val cat = ratingsByScope[RatingScopes.forGame(gameType)]
-        val base = PiRepository.categoryDifficultyRating(
+        return PiRepository.categoryDifficultyRating(
             rating, cat?.value ?: PiRepository.STARTING_RATING,
         )
-        return difficulty.contentRating(base)
     }
     // Row 2 placement counts: draws count as relief, like losses.
     val placementGamesDone = ratingState?.placementGames ?: 0
@@ -370,7 +375,8 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     },
                     difficulty = difficulty,
                     onDifficultyChange = { onDifficultyChange(it) },
-                    onDrills = { screen = Screen.Drills },
+                    onDrills = { screen = Screen.Drills() },
+                    onDrillsFromGames = { screen = Screen.Drills(fromGames = true) },
                     onClaimQuest = { qid -> scope.launch { repo.claimQuest(DateKeys.today(), qid) } },
                     onToggleSound = { scope.launch { prefs.setSoundOn(it) } },
                     onToggleHaptics = { scope.launch { prefs.setHapticsOn(it) } },
@@ -479,7 +485,10 @@ fun PiDangalRoot(repo: PiRepository, prefs: PiPrefs) {
                     onHome = { screen = Screen.Main() },
                     onGames = { screen = Screen.Main(Tab.GAMES) },
                 )
-                Screen.Drills -> DrillsScreen(repo, settings, onBack = { screen = Screen.Main() })
+                is Screen.Drills -> DrillsScreen(
+                    repo, settings,
+                    onBack = { screen = Screen.Main(drillsBackTab(s.fromGames)) },
+                )
                 // PRACTICE-DISPATCH-BEGIN
                 is Screen.Practice -> {
                     // Solo practice: local difficulty only. A never-played
@@ -914,7 +923,7 @@ internal fun WelcomeScreen(onStart: () -> Unit, onSkip: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 GlyphNumber(GlyphKind.CLOCK, "60s", MidnightArena.Muted, 20.dp, 17.sp)
-                GlyphNumber(GlyphKind.BOLT, "12 games", MidnightArena.Muted, 20.dp, 17.sp)
+                GlyphNumber(GlyphKind.BOLT, "18 games", MidnightArena.Muted, 20.dp, 17.sp)
                 GlyphNumber(GlyphKind.SHIELD, "Offline", MidnightArena.Muted, 20.dp, 17.sp)
             }
             Spacer(Modifier.height(22.dp))
@@ -1195,6 +1204,8 @@ internal fun MainShell(
     difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
     onDifficultyChange: (BoutDifficulty) -> Unit = {},
     onDrills: () -> Unit = {},
+    /** Drills entry from Games; back returns to the Games tab. */
+    onDrillsFromGames: () -> Unit = onDrills,
 ) {
     val context = LocalContext.current
     val shellScope = rememberCoroutineScope()
@@ -1262,6 +1273,9 @@ internal fun MainShell(
                     onDifficultyChange = onDifficultyChange,
                     onGame = onGameFromGames,
                     onPractice = onPracticeFromGames,
+                    seedhiLevel = seedhiLevel,
+                    onSeedhiLadder = { onTab(Tab.SEEDHI) },
+                    onDrills = onDrillsFromGames,
                 )
                 Tab.SEEDHI -> SeedhiScreen(
                     repo, seedhiProgress, pies, settings,
@@ -1347,6 +1361,8 @@ internal fun HomeScreen(
                 placementPending = placementPending,
                 onGame = onGame,
                 onGames = onGames,
+                onSeedhi = onSeedhi,
+                onDrills = onDrills,
             )
             Spacer(Modifier.height(16.dp))
             if (canRepairStreak) {
@@ -1600,9 +1616,9 @@ internal fun HomeScreen(
                         tint = MidnightArena.Lime, modifier = Modifier.size(36.dp))
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("All 12 games", fontWeight = FontWeight.Bold,
+                        Text("All 18 games", fontWeight = FontWeight.Bold,
                             fontSize = 20.sp, color = MidnightArena.Text)
-                        Text("Math · Puzzle · Memory · Strategy",
+                        Text("Arena · Seedhi · Drills",
                             color = MidnightArena.Muted, fontSize = 13.sp)
                     }
                     Icon(Icons.AutoMirrored.Filled.ArrowForward, "All games",
@@ -1637,25 +1653,91 @@ internal val ARENA_GAMES = listOf(
     ArenaGame("hex", "Hex", 4, "Duel"),
 )
 
-/** Games tab sections. Every Arena game appears in exactly one category. */
+/** What tapping a Games tile opens. */
+internal enum class GameEntryKind { ARENA, SEEDHI, DRILLS }
+
+/**
+ * One entry in the complete Games index: 12 Arena games + 5 Seedhi types
+ * + Akhada Drills = 18. Nothing playable lives outside this list.
+ */
+internal data class GameEntry(
+    val id: String,
+    val name: String,
+    val shortName: String,
+    val kind: GameEntryKind,
+    val category: String,
+    /** Canvas motif id (Seedhi types reuse their practice motif mapping). */
+    val motifId: String,
+    /** Short meta under the name, e.g. "60s", "Free", "10 Qs". */
+    val meta: String,
+)
+
+/**
+ * Games filters. Every one of the 18 entries appears in exactly one
+ * category (Drills sits in Math, where its questions live); filter
+ * counts therefore sum to 18.
+ */
 internal data class GameCategory(val label: String, val gameIds: List<String>)
 
 internal val GAME_CATEGORIES: List<GameCategory> = listOf(
-    GameCategory("Math", listOf("sprint", "ability", "timebank", "fastest", "flash_anzan")),
+    GameCategory(
+        "Math",
+        listOf("sprint", "ability", "timebank", "fastest", "flash_anzan", "drills"),
+    ),
     GameCategory("Puzzle", listOf("crossmath", "kenken", "math_maze", "sudoku")),
     GameCategory("Memory", listOf("mindsnap", "pinball_recall")),
     GameCategory("Strategy", listOf("hex")),
+    GameCategory("Seedhi", listOf("queens", "tango", "zip", "sudoku_mini", "flip_match")),
 )
 
-internal fun gamesInCategory(category: GameCategory): List<ArenaGame> =
-    category.gameIds.mapNotNull { id -> ARENA_GAMES.firstOrNull { it.id == id } }
+internal val SEEDHI_GAME_ENTRIES: List<GameEntry> = listOf(
+    GameEntry("queens", "Queens", "Queens", GameEntryKind.SEEDHI, "Seedhi", "hex", "Free"),
+    GameEntry("tango", "Tango", "Tango", GameEntryKind.SEEDHI, "Seedhi", "mindsnap", "Free"),
+    GameEntry("zip", "Zip", "Zip", GameEntryKind.SEEDHI, "Seedhi", "math_maze", "Free"),
+    // Distinct from Arena "Sudoku" (Puzzle): this is the Seedhi mini grid.
+    GameEntry("sudoku_mini", "Sudoku Mini", "Sudoku Mini", GameEntryKind.SEEDHI, "Seedhi", "sudoku", "Mini"),
+    GameEntry("flip_match", "Flip Match", "Flip", GameEntryKind.SEEDHI, "Seedhi", "pinball_recall", "Free"),
+)
+
+internal val DRILLS_GAME_ENTRY = GameEntry(
+    "drills", "Akhada Drills", "Drills", GameEntryKind.DRILLS, "Math", "ability", "10 Qs",
+)
+
+/** Arena entries derived from [ARENA_GAMES] so ids/names never drift. */
+internal fun arenaGameEntries(): List<GameEntry> = ARENA_GAMES.map { game ->
+    GameEntry(
+        id = game.id,
+        name = game.name,
+        shortName = shortGameName(game),
+        kind = GameEntryKind.ARENA,
+        category = GAME_CATEGORIES.first { game.id in it.gameIds }.label,
+        motifId = game.id,
+        meta = game.time,
+    )
+}
+
+/** The complete index, in All-filter order: Arena, then Seedhi, then Drills. */
+internal val ALL_GAMES: List<GameEntry> =
+    arenaGameEntries() + SEEDHI_GAME_ENTRIES + DRILLS_GAME_ENTRY
+
+/** Filter chips: All first, then each category, each with its count. */
+internal val GAME_FILTERS: List<String> = listOf("All") + GAME_CATEGORIES.map { it.label }
+
+internal fun gameFilterCount(filter: String): Int =
+    if (filter == "All") ALL_GAMES.size
+    else GAME_CATEGORIES.firstOrNull { it.label == filter }?.gameIds?.size ?: 0
+
+/** Entries shown for [filter]; All keeps catalogue order. */
+internal fun gamesForFilter(filter: String): List<GameEntry> =
+    if (filter == "All") ALL_GAMES
+    else ALL_GAMES.filter { it.category == filter }
 
 /**
- * Games are never gated: placement pending or not, all 12 stay visible
+ * Games are never gated: placement pending or not, all 18 stay visible
  * and playable (placement only calibrates the Sprint rival).
  */
 internal fun visibleGameIds(placementPending: Boolean): List<String> =
-    ARENA_GAMES.map { it.id }
+    ALL_GAMES.map { it.id }
 
 private fun shortGameName(game: ArenaGame): String = when (game.id) {
     "fastest" -> "Fastest"
@@ -1666,189 +1748,351 @@ private fun shortGameName(game: ArenaGame): String = when (game.id) {
     else -> game.name
 }
 
-/** Round "?" replay button; nested clickable inside a tile. */
+/**
+ * Compact tile action: 44dp touch target, quiet 28dp visual chip, so
+ * how-to (?) and practice (target) survive on 3-column tiles.
+ */
 @Composable
-private fun HowToButton(gameName: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(MidnightArena.Elevated)
-            .border(1.dp, MidnightArena.Border, CircleShape)
-            .clickable(role = Role.Button) { onClick() }
-            .semantics { contentDescription = "How to play $gameName" },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text("?", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = MidnightArena.Lime)
-    }
-}
-
-/** Round target button: solo practice, nested clickable inside a tile. */
-@Composable
-private fun PracticeButton(gameName: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun TileAction(
+    description: String,
+    modifier: Modifier = Modifier,
+    practice: Boolean = false,
+    onClick: () -> Unit,
+) {
     Box(
         modifier
             .size(44.dp)
-            .clip(CircleShape)
-            .background(MidnightArena.Cyan.copy(alpha = 0.16f))
-            .border(1.dp, MidnightArena.Cyan.copy(alpha = 0.55f), CircleShape)
             .clickable(role = Role.Button) { onClick() }
-            .semantics { contentDescription = "Practice $gameName solo, no rating" },
+            .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            Icons.Filled.TrackChanges,
-            contentDescription = null,
-            tint = MidnightArena.Cyan,
-            modifier = Modifier.size(24.dp),
-        )
+        Box(
+            Modifier.size(28.dp)
+                .clip(CircleShape)
+                .background(
+                    if (practice) MidnightArena.Cyan.copy(alpha = 0.18f)
+                    else MidnightArena.Elevated,
+                )
+                .border(
+                    1.dp,
+                    if (practice) MidnightArena.Cyan.copy(alpha = 0.55f)
+                    else MidnightArena.Border,
+                    CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (practice) {
+                Icon(
+                    Icons.Filled.TrackChanges,
+                    contentDescription = null,
+                    tint = MidnightArena.Cyan,
+                    modifier = Modifier.size(17.dp),
+                )
+            } else {
+                Text(
+                    "?", fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    color = MidnightArena.Lime,
+                )
+            }
+        }
     }
 }
 
-/** Motif tile used by the Games tab grid. All games unlocked, always. */
+/**
+ * Compact motif tile for the aggregated Games grid. Category is printed
+ * on every tile, so All never reads as a mystery pile. All open, always.
+ */
 @Composable
 private fun GameTile(
     modifier: Modifier,
-    game: ArenaGame,
-    difficulty: BoutDifficulty,
+    entry: GameEntry,
     onClick: () -> Unit,
-    onHowTo: () -> Unit,
-    onPractice: () -> Unit = {},
+    onHowTo: (() -> Unit)?,
+    onPractice: () -> Unit,
 ) {
     Box(modifier) {
         GlassCard(
-            Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
+            Modifier.fillMaxWidth().height(124.dp)
+                .semantics { contentDescription = "Open ${entry.name}" },
+            cornerRadius = 20.dp,
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
             onClick = onClick,
         ) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                GameMotif(gameId = game.id, modifier = Modifier.size(84.dp))
-            }
-            Spacer(Modifier.height(10.dp))
-            Text(game.name, fontWeight = FontWeight.Bold,
-                color = MidnightArena.Text, fontSize = 18.sp,
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                DifficultyDots(level = game.dots, modifier = Modifier.height(14.dp))
-                Spacer(Modifier.width(10.dp))
-                GlyphNumber(GlyphKind.CLOCK, game.time,
-                    MidnightArena.Muted, 16.dp, 14.sp)
-            }
-            if (difficulty == BoutDifficulty.EASY) {
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Glyph(kind = GlyphKind.LEAF, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Glyph(kind = GlyphKind.SHIELD, modifier = Modifier.size(16.dp))
+                if (entry.kind == GameEntryKind.DRILLS) {
+                    Box(
+                        Modifier.size(64.dp).clip(RoundedCornerShape(16.dp))
+                            .background(MidnightArena.Lime.copy(alpha = 0.12f))
+                            .border(
+                                1.dp, MidnightArena.Lime.copy(alpha = 0.38f),
+                                RoundedCornerShape(16.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(42.dp))
+                    }
+                } else {
+                    GameMotif(gameId = entry.motifId, modifier = Modifier.size(64.dp))
                 }
             }
+            Spacer(Modifier.height(5.dp))
+            Text(
+                entry.shortName, fontWeight = FontWeight.Bold,
+                color = MidnightArena.Text, fontSize = 13.sp, lineHeight = 15.sp,
+                maxLines = 1,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                "${entry.category} · ${entry.meta}",
+                color = MidnightArena.Muted, fontSize = 11.sp, lineHeight = 13.sp,
+                maxLines = 1,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center,
+            )
         }
-        PracticeButton(
-            gameName = game.name,
-            modifier = Modifier.align(Alignment.TopStart).padding(6.dp),
+        TileAction(
+            description = "Practice ${entry.name} solo, no rating",
+            modifier = Modifier.align(Alignment.TopStart),
+            practice = true,
             onClick = onPractice,
         )
-        HowToButton(
-            gameName = game.name,
-            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
-            onClick = onHowTo,
+        if (onHowTo != null) {
+            TileAction(
+                description = "How to play ${entry.name}",
+                modifier = Modifier.align(Alignment.TopEnd),
+                onClick = onHowTo,
+            )
+        }
+    }
+}
+
+/** Filter chip with honest count; selected chip carries the lime. */
+@Composable
+private fun GameFilterChip(label: String, count: Int, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(50))
+            .background(if (selected) MidnightArena.Lime else MidnightArena.Card)
+            .border(
+                1.dp,
+                if (selected) MidnightArena.Lime else MidnightArena.Border,
+                RoundedCornerShape(50),
+            )
+            .clickable(role = Role.RadioButton) { onClick() }
+            .semantics {
+                semanticsSelected = selected
+                contentDescription = "$label games, $count"
+            }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "$label $count",
+            fontWeight = FontWeight.Bold, fontSize = 14.sp,
+            color = if (selected) MidnightArena.OnPrimary else MidnightArena.Muted,
         )
     }
 }
 
 /**
- * Games tab: every game, grouped, one tap to its detail. No locks, no
- * placement gate — like Matiks, the catalogue is the front door.
+ * Seedhi tile choice: free practice for this type, or the ladder at the
+ * current level. One tap each, no hunting through tabs.
+ */
+@Composable
+private fun SeedhiChoiceSheet(
+    entry: GameEntry,
+    seedhiLevel: Int,
+    onDismiss: () -> Unit,
+    onPractice: () -> Unit,
+    onLadder: () -> Unit,
+    onHowTo: () -> Unit,
+) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        GlassCard(
+            Modifier.fillMaxWidth(),
+            cornerRadius = 28.dp,
+            contentPadding = PaddingValues(20.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GameMotif(gameId = entry.motifId, modifier = Modifier.size(64.dp))
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        entry.name,
+                        fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        fontSize = 34.sp, lineHeight = 34.sp, color = MidnightArena.Text,
+                    )
+                    Text(
+                        "Seedhi · Level $seedhiLevel",
+                        color = MidnightArena.Muted, fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                    )
+                }
+                TileAction(
+                    description = "How to play ${entry.name}",
+                    onClick = onHowTo,
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            PrimaryCta("PRACTICE FREE", onClick = onPractice, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(10.dp))
+            SecondaryCta(
+                "SEEDHI LADDER · LEVEL $seedhiLevel",
+                onClick = onLadder,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
+                Text("Close", color = MidnightArena.Muted, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/**
+ * Games tab: the complete index — 12 Arena + 5 Seedhi + Drills = 18,
+ * compact 3-column tiles, category filters with counts. No locks, no
+ * placement gate, nothing playable hidden in another tab.
  */
 @Composable
 internal fun GamesScreen(
     difficulty: BoutDifficulty = BoutDifficulty.STANDARD,
     onDifficultyChange: (BoutDifficulty) -> Unit = {},
     onGame: (String) -> Unit = {},
-    /** Solo practice for a game id; exit returns to the Games tab. */
+    /** Solo practice for an Arena/Seedhi id; exit returns to the Games tab. */
     onPractice: (String) -> Unit = {},
+    seedhiLevel: Int = 1,
+    /** Seedhi choice sheet ladder entry: jumps to the Seedhi tab. */
+    onSeedhiLadder: () -> Unit = {},
+    /** Drills tile; back returns to the Games tab. */
+    onDrills: () -> Unit = {},
+    /** Screenshot/test entry point; All is the real default. */
+    initialFilter: String = "All",
 ) {
-    var howToFor by remember { mutableStateOf<ArenaGame?>(null) }
+    var filter by remember { mutableStateOf(initialFilter) }
+    var howToFor by remember { mutableStateOf<GameEntry?>(null) }
+    var seedhiChoice by remember { mutableStateOf<GameEntry?>(null) }
+    val entries = gamesForFilter(filter)
     LazyColumn(
-        Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding(),
+        Modifier.fillMaxSize().padding(horizontal = 16.dp).statusBarsPadding(),
         contentPadding = PaddingValues(bottom = 24.dp),
     ) {
         item {
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "Games",
                     fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                    fontSize = 44.sp, lineHeight = 44.sp, color = MidnightArena.Text,
+                    fontSize = 40.sp, lineHeight = 40.sp, color = MidnightArena.Text,
                 )
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
                 Box(
                     Modifier.clip(RoundedCornerShape(50))
                         .background(MidnightArena.Lime)
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(horizontal = 11.dp, vertical = 3.dp),
                 ) {
-                    Text("12", fontWeight = FontWeight.Bold, fontSize = 16.sp,
-                        color = MidnightArena.OnPrimary)
+                    Text(
+                        ALL_GAMES.size.toString(), fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp, color = MidnightArena.OnPrimary,
+                    )
                 }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "All open", color = MidnightArena.Muted,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                )
             }
-            Spacer(Modifier.height(4.dp))
-            Text("Pick any. All open.", color = MidnightArena.Muted,
-                fontWeight = FontWeight.Bold, fontSize = 15.sp)
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
             DifficultySelector(difficulty, onDifficultyChange)
-        }
-        GAME_CATEGORIES.forEach { category ->
-            item {
-                Spacer(Modifier.height(22.dp))
-                SectionLabel(category.label)
-                Spacer(Modifier.height(10.dp))
-            }
-            items(gamesInCategory(category).chunked(2)) { pair ->
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    pair.forEach { game ->
-                        GameTile(
-                            modifier = Modifier.weight(1f),
-                            game = game,
-                            difficulty = difficulty,
-                            onClick = { onGame(game.id) },
-                            onHowTo = { howToFor = game },
-                            onPractice = { onPractice(game.id) },
-                        )
-                    }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(12.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(GAME_FILTERS) { label ->
+                    GameFilterChip(
+                        label = label,
+                        count = gameFilterCount(label),
+                        selected = filter == label,
+                        onClick = { filter = label },
+                    )
                 }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        items(entries.chunked(3)) { row ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                row.forEach { entry ->
+                    GameTile(
+                        modifier = Modifier.weight(1f),
+                        entry = entry,
+                        onClick = {
+                            when (entry.kind) {
+                                GameEntryKind.ARENA -> onGame(entry.id)
+                                GameEntryKind.SEEDHI -> seedhiChoice = entry
+                                GameEntryKind.DRILLS -> onDrills()
+                            }
+                        },
+                        onHowTo = if (entry.kind == GameEntryKind.DRILLS) null
+                        else ({ howToFor = entry }),
+                        onPractice = {
+                            if (entry.kind == GameEntryKind.DRILLS) onDrills()
+                            else onPractice(entry.id)
+                        },
+                    )
+                }
+                repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
-    howToFor?.let { game ->
-        HowToPlaySheet(
-            game = game.id,
-            gameName = game.name,
-            onDismiss = { howToFor = null },
+    seedhiChoice?.let { entry ->
+        SeedhiChoiceSheet(
+            entry = entry,
+            seedhiLevel = seedhiLevel,
+            onDismiss = { seedhiChoice = null },
             onPractice = {
-                howToFor = null
-                onPractice(game.id)
+                seedhiChoice = null
+                onPractice(entry.id)
+            },
+            onLadder = {
+                seedhiChoice = null
+                onSeedhiLadder()
+            },
+            onHowTo = {
+                seedhiChoice = null
+                howToFor = entry
             },
         )
+    }
+    howToFor?.let { entry ->
+        if (entry.kind == GameEntryKind.SEEDHI) {
+            SeedhiHowToSheet(
+                type = entry.id,
+                typeName = entry.name,
+                onDismiss = { howToFor = null },
+                onPractice = {
+                    howToFor = null
+                    onPractice(entry.id)
+                },
+            )
+        } else {
+            HowToPlaySheet(
+                game = entry.id,
+                gameName = entry.name,
+                onDismiss = { howToFor = null },
+                onPractice = {
+                    howToFor = null
+                    onPractice(entry.id)
+                },
+            )
+        }
     }
 }
 
 /**
- * Compact Home rail: all 12 games visible without scrolling past the
- * hero, plus an "All" chip into the Games tab.
+ * Compact Home rail: all 18 entries reachable without scrolling past
+ * the hero, plus an "All 18" chip into the complete Games index.
  */
 @Composable
 private fun GamesRail(
@@ -1856,6 +2100,8 @@ private fun GamesRail(
     placementPending: Boolean,
     onGame: (String) -> Unit,
     onGames: () -> Unit,
+    onSeedhi: () -> Unit = onGames,
+    onDrills: () -> Unit = onGames,
 ) {
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1872,21 +2118,41 @@ private fun GamesRail(
             contentPadding = PaddingValues(end = 4.dp),
         ) {
             items(visibleGameIds(placementPending)) { id ->
-                val game = ARENA_GAMES.first { it.id == id }
+                val game = ALL_GAMES.first { it.id == id }
                 Column(
                     Modifier.width(80.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(MidnightArena.Card)
                         .border(1.dp, MidnightArena.Border, RoundedCornerShape(20.dp))
-                        .clickable(role = Role.Button) { onGame(game.id) }
-                        .semantics { contentDescription = "Play ${game.name}" }
+                        .clickable(role = Role.Button) {
+                            when (game.kind) {
+                                GameEntryKind.ARENA -> onGame(game.id)
+                                GameEntryKind.SEEDHI -> onSeedhi()
+                                GameEntryKind.DRILLS -> onDrills()
+                            }
+                        }
+                        .semantics { contentDescription = "Open ${game.name}" }
                         .padding(vertical = 10.dp, horizontal = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    GameMotif(gameId = game.id, modifier = Modifier.size(52.dp))
+                    if (game.kind == GameEntryKind.DRILLS) {
+                        Box(
+                            Modifier.size(52.dp).clip(RoundedCornerShape(14.dp))
+                                .background(MidnightArena.Lime.copy(alpha = 0.12f))
+                                .border(
+                                    1.dp, MidnightArena.Lime.copy(alpha = 0.38f),
+                                    RoundedCornerShape(14.dp),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Glyph(kind = GlyphKind.DUMBBELL, modifier = Modifier.size(34.dp))
+                        }
+                    } else {
+                        GameMotif(gameId = game.motifId, modifier = Modifier.size(52.dp))
+                    }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        shortGameName(game), fontWeight = FontWeight.Bold,
+                        game.shortName, fontWeight = FontWeight.Bold,
                         fontSize = 13.sp, color = MidnightArena.Text,
                         maxLines = 1, textAlign = TextAlign.Center,
                     )
@@ -1899,7 +2165,7 @@ private fun GamesRail(
                         .background(MidnightArena.Elevated)
                         .border(1.dp, MidnightArena.Lime, RoundedCornerShape(20.dp))
                         .clickable(role = Role.Button) { onGames() }
-                        .semantics { contentDescription = "All games" }
+                        .semantics { contentDescription = "All 18 games" }
                         .padding(vertical = 10.dp, horizontal = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -1909,7 +2175,7 @@ private fun GamesRail(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "All →", fontWeight = FontWeight.Bold,
+                        "All 18 →", fontWeight = FontWeight.Bold,
                         fontSize = 13.sp, color = MidnightArena.Lime,
                         maxLines = 1, textAlign = TextAlign.Center,
                     )
@@ -2438,7 +2704,9 @@ internal fun GameDetailScreen(
                 Text(meta.name, fontWeight = FontWeight.Bold, fontSize = 24.sp,
                     color = MidnightArena.Text)
                 Spacer(Modifier.width(10.dp))
-                HowToButton(gameName = meta.name) { showHowToReplay = true }
+                TileAction(description = "How to play ${meta.name}") {
+                    showHowToReplay = true
+                }
                 Spacer(Modifier.weight(1f))
                 DifficultyDots(level = dots, modifier = Modifier.height(16.dp))
                 Spacer(Modifier.width(12.dp))
@@ -2672,6 +2940,7 @@ internal fun GameScreen(
     var lastPoints by remember { mutableIntStateOf(0) }
     var pointsTick by remember { mutableIntStateOf(0) }
     var finished by remember { mutableStateOf(false) }
+    var wrongFeedback by remember { mutableStateOf("") }
     val sfx = rememberSfxPlayer(enabled = settings.soundOn)
     val haptics = rememberArenaHaptics(enabled = settings.hapticsOn)
 
@@ -2736,24 +3005,30 @@ internal fun GameScreen(
         val verdict = session.submit(parsed, elapsed)
         if (!verdict.accepted) return
         if (verdict.correct) {
+            wrongFeedback = ""
             lastPoints = verdict.points; pointsTick++
             sfx.correct(); haptics.correct()
             if (session.combo > 0 && session.combo % 5 == 0) { sfx.combo(session.combo / 5); haptics.combo() }
         } else {
+            // Stays up until the next answer: shake alone is 120 ms and
+            // absent under reduced motion.
+            wrongFeedback = wrongAnswerFeedback(verdict.correctAnswer)
             wrongTick++; sfx.wrong(); haptics.wrong()
         }
         input = ""
         questionTick++
     }
 
+    // Short screens: shrink chrome so the keypad never clips off-screen.
+    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 720
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).statusBarsPadding()) {
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { paused = true }) {
                 Icon(Icons.Filled.Pause, "Pause", tint = MidnightArena.Text)
             }
             Spacer(Modifier.weight(1f))
-            TimerRing(secondsLeft = secondsLeft, totalSeconds = 60, size = 68.dp)
+            TimerRing(secondsLeft = secondsLeft, totalSeconds = 60, size = if (compact) 56.dp else 68.dp)
             Spacer(Modifier.weight(1f))
             ComboFlame(combo = session.combo, modifier = Modifier.size(52.dp))
         }
@@ -2772,10 +3047,14 @@ internal fun GameScreen(
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 key(questionTick) {
-                    Text(question.text, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        fontSize = 76.sp, color = MidnightArena.Text, textAlign = TextAlign.Center)
+                    Text(
+                        // Hidden while paused: no free thinking time.
+                        if (paused) "Paused" else question.text,
+                        fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                        fontSize = questionFontSp(question.text.length, compact).sp,
+                        color = MidnightArena.Text, textAlign = TextAlign.Center)
                 }
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(if (compact) 8.dp else 18.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // Minus toggle for negative answers (high bands).
                     Box(Modifier.size(52.dp).clip(RoundedCornerShape(16.dp)).background(MidnightArena.Card)
@@ -2788,7 +3067,7 @@ internal fun GameScreen(
                         Text("−", fontSize = 28.sp, color = MidnightArena.Muted, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.width(12.dp))
-                    Box(Modifier.width(210.dp).height(72.dp).clip(RoundedCornerShape(24.dp))
+                    Box(Modifier.width(210.dp).height(if (compact) 60.dp else 72.dp).clip(RoundedCornerShape(24.dp))
                         .background(MidnightArena.Card)
                         .border(1.5.dp, MidnightArena.Lime.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
                         .shake(wrongTick),
@@ -2799,6 +3078,10 @@ internal fun GameScreen(
                     Spacer(Modifier.width(64.dp))
                 }
                 Box(Modifier.height(34.dp), contentAlignment = Alignment.Center) {
+                    if (wrongFeedback.isNotEmpty()) {
+                        Text(wrongFeedback, color = MidnightArena.Rose,
+                            fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
                     if (pointsTick > 0) FloatingPoints(points = lastPoints, trigger = pointsTick)
                 }
             }
@@ -2806,7 +3089,7 @@ internal fun GameScreen(
         NumericKeypad(
             onDigit = { d ->
                 if (!paused && !finished) {
-                    val next = (input + d).take(7)
+                    val next = appendAnswerDigit(input, d, maxLength = 7)
                     input = next
                     val answerText = question.answer.toString()
                     val digits = next.removePrefix("-")
@@ -2821,11 +3104,12 @@ internal fun GameScreen(
             onBackspace = { if (!paused) input = input.dropLast(1) },
             enabled = !paused && !finished,
             hapticsEnabled = settings.hapticsOn,
+            keyHeight = if (compact) 64.dp else 68.dp,
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(if (compact) 4.dp else 10.dp))
         Text("×5 streak = +10%", color = MidnightArena.Faint, fontSize = 12.sp,
             modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(if (compact) 6.dp else 14.dp))
     }
 
     if (paused && !finished) {

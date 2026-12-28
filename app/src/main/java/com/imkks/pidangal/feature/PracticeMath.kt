@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -215,7 +217,8 @@ private fun SprintPracticeBody(session: PracticeSession, difficulty: BoutDifficu
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        // Scrollable so Hint/Solution/Next stay reachable on short screens.
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -324,7 +327,8 @@ private fun AbilityPracticeBody(session: PracticeSession, difficulty: BoutDiffic
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        // Scrollable so Hint/Solution/Next stay reachable on short screens.
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -461,7 +465,8 @@ private fun TimeBankPracticeBody(session: PracticeSession, difficulty: BoutDiffi
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        // Scrollable so Hint/Solution/Next stay reachable on short screens.
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -564,6 +569,9 @@ private fun FastestPracticeBody(session: PracticeSession, difficulty: BoutDiffic
     var streak by remember { mutableIntStateOf(0) }
 
     val question = round.question
+    // Clock text and par bar read the same value; in feedback that is the
+    // recorded solve time, not the last 50 ms tick before the tap.
+    val shownSolveMs = if (phase == PracticePhase.Answering) questionElapsedMs else lastSolveMs
 
     LaunchedEffect(phase, difficulty, roundIndex) {
         if (phase != PracticePhase.Answering) return@LaunchedEffect
@@ -616,7 +624,8 @@ private fun FastestPracticeBody(session: PracticeSession, difficulty: BoutDiffic
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        // Scrollable so Hint/Solution/Next stay reachable on short screens.
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -627,13 +636,11 @@ private fun FastestPracticeBody(session: PracticeSession, difficulty: BoutDiffic
             )
             Spacer(Modifier.width(12.dp))
             Text(
-                formatSolveSeconds(
-                    if (phase == PracticePhase.Answering) questionElapsedMs else lastSolveMs,
-                ),
+                formatSolveSeconds(shownSolveMs),
                 fontFamily = BarlowCondensed,
                 fontWeight = FontWeight.Bold,
                 fontSize = 20.sp,
-                color = if (questionElapsedMs > question.parMs) {
+                color = if (shownSolveMs > question.parMs) {
                     MidnightArena.Rose
                 } else {
                     MidnightArena.Text
@@ -643,8 +650,8 @@ private fun FastestPracticeBody(session: PracticeSession, difficulty: BoutDiffic
             ComboFlame(combo = streak, modifier = Modifier.height(40.dp))
         }
         PracticeParBar(
-            fraction = questionElapsedMs.toFloat() / question.parMs.coerceAtLeast(1L).toFloat(),
-            overPar = questionElapsedMs > question.parMs,
+            fraction = shownSolveMs.toFloat() / question.parMs.coerceAtLeast(1L).toFloat(),
+            overPar = shownSolveMs > question.parMs,
         )
         PracticeQuestionCard(question.text)
         PracticeFeedbackSlot(feedbackCorrect, feedbackMessage)
@@ -759,6 +766,7 @@ private fun AnzanPracticeBody(session: PracticeSession, difficulty: BoutDifficul
         }
         phase = AnzanPhase.Flashing
         flashIndex = -1
+        input = ""
         delay(550)
         val intervalMs = anzanFlashMs(config, reducedMotion)
         val gapMs = (intervalMs / 5).coerceIn(100L, 180L)
@@ -820,7 +828,8 @@ private fun AnzanPracticeBody(session: PracticeSession, difficulty: BoutDifficul
     }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        // Scrollable so Hint/Solution/Next stay reachable on short screens.
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -990,7 +999,27 @@ private fun PracticeFeedbackSlot(correct: Boolean?, message: String) {
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
         contentAlignment = Alignment.Center,
     ) {
-        PracticeFeedback(correct = correct, message = message)
+        when (practiceFeedbackKind(correct, message)) {
+            PracticeFeedbackKind.Hidden -> Unit
+            // Hints and prompts arrive with correct == null; rendering
+            // only the correct/wrong banner made every hint invisible.
+            PracticeFeedbackKind.Neutral -> Text(
+                message,
+                color = MidnightArena.Cyan,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MidnightArena.Cyan.copy(alpha = 0.12f))
+                    .border(1.dp, MidnightArena.Cyan.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .semantics { contentDescription = message },
+            )
+            PracticeFeedbackKind.Correct, PracticeFeedbackKind.Wrong ->
+                PracticeFeedback(correct = correct, message = message)
+        }
     }
 }
 
@@ -1241,7 +1270,7 @@ private fun PracticeAnswerEntry(
         NumericKeypad(
             onDigit = { d ->
                 if (enabled) {
-                    val next = (input + d).take(7)
+                    val next = appendAnswerDigit(input, d, maxLength = 7)
                     onInput(next)
                     if (autoSubmit && shouldAutoSubmitPractice(next, answer)) onSubmit(next)
                 }
@@ -1274,6 +1303,22 @@ internal fun practiceBaseRating(game: String): Int = when (game) {
 /** Content rating actually generated at for [game] on [difficulty]. */
 internal fun practiceContentRating(game: String, difficulty: BoutDifficulty): Int =
     difficulty.contentRating(practiceBaseRating(game))
+
+/** Which feedback banner a practice slot shows. */
+internal enum class PracticeFeedbackKind { Hidden, Neutral, Correct, Wrong }
+
+/**
+ * Feedback decision: correct/wrong verdicts get their banner; a message
+ * with no verdict (hint, prompt) is Neutral and must still render —
+ * hints set correct = null, and dropping those made hints invisible.
+ */
+internal fun practiceFeedbackKind(correct: Boolean?, message: String): PracticeFeedbackKind =
+    when {
+        correct == true -> PracticeFeedbackKind.Correct
+        correct == false -> PracticeFeedbackKind.Wrong
+        message.isNotBlank() -> PracticeFeedbackKind.Neutral
+        else -> PracticeFeedbackKind.Hidden
+    }
 
 /** Arena auto-submit rule: exact match, or digit count reached. */
 internal fun shouldAutoSubmitPractice(input: String, answer: Int): Boolean {
@@ -1341,8 +1386,11 @@ internal fun practiceBankDeltaLabel(
 ): String = when {
     appliedMs > 0L -> "+${trimmedSeconds(appliedMs)}"
     appliedMs < 0L -> "−${trimmedSeconds(-appliedMs)}"
+    // A correct answer at the floor still applies +3 s, so applied == 0
+    // at the floor can only be a wrong answer the floor absorbed — even
+    // when a caller derives `correct` from the (zero) delta's sign.
+    bankAfterMs <= PRACTICE_BANK_FLOOR_MS -> "Floor 5s"
     correct && bankAfterMs >= maxBankMs -> "Bank full"
-    !correct && bankAfterMs <= PRACTICE_BANK_FLOOR_MS -> "Floor 5s"
     else -> "0s"
 }
 
@@ -1447,7 +1495,7 @@ internal fun abilityHint(preset: AbilityPreset): String = when (preset) {
     AbilityPreset.DIV -> "Which × gives the big number?"
     AbilityPreset.HCF -> "Largest number dividing both"
     AbilityPreset.LCM -> "Smallest multiple of both"
-    AbilityPreset.ROOT -> "Which number × itself?"
+    AbilityPreset.ROOT -> "Undo the power"
     AbilityPreset.EXPO -> "Multiply it out"
     AbilityPreset.SOS -> "Square each, then add"
     AbilityPreset.PF -> "Break it into primes"

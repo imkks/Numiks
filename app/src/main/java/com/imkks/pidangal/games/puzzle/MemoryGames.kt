@@ -188,7 +188,49 @@ object MindSnapEngine {
         }
         return MindSnapResult(hits, misses, perfect, points)
     }
+
+    /**
+     * Reveal classification for the feedback beat after Lock in.
+     * GRID: tapped lit = correct, tapped dark = wrong, untapped lit =
+     * missed. SEQUENCE is order-aware (matching [score]): a tap is
+     * correct only when it is the next expected tile; a lit tile tapped
+     * out of order is wrong, and lit tiles never tapped in order are
+     * missed. The three sets are disjoint.
+     */
+    fun revealCells(round: MindSnapRound, taps: List<Int>): MindSnapReveal {
+        val distinct = taps.distinct().take(round.config.maxTaps)
+        val correct = mutableSetOf<Int>()
+        val wrong = mutableSetOf<Int>()
+        when (round.mode) {
+            MindSnapMode.GRID -> for (tap in distinct) {
+                if (tap in round.litSet) correct.add(tap) else wrong.add(tap)
+            }
+            MindSnapMode.SEQUENCE -> {
+                var next = 0
+                for (tap in distinct) {
+                    if (next < round.litCells.size && tap == round.litCells[next]) {
+                        correct.add(tap)
+                        next++
+                    } else {
+                        wrong.add(tap)
+                    }
+                }
+            }
+        }
+        return MindSnapReveal(
+            correct = correct,
+            wrong = wrong,
+            missed = round.litSet - correct - wrong,
+        )
+    }
 }
+
+/** Tile sets for the MindSnap reveal beat; see [MindSnapEngine.revealCells]. */
+data class MindSnapReveal(
+    val correct: Set<Int>,
+    val wrong: Set<Int>,
+    val missed: Set<Int>,
+)
 
 // ---------------------------------------------------------------------------
 // Pinball Recall — deterministic peg-grid ball drop (plan §4.2, base 120)
@@ -397,6 +439,101 @@ object PinballEngine {
         kotlin.math.abs(guessedColumn - round.exitColumn) == 1 -> OFF_BY_ONE_POINTS
         else -> 0
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pinball ball-flow trace — pure path/timing logic for Watch→Call→Reveal.
+// Scoring, bot rolls and difficulty math live in PinballEngine and are
+// untouched by the redesign; this only describes how the ball is shown.
+// ---------------------------------------------------------------------------
+
+/**
+ * One row of the drop: the ball arrives at ([row], [fromColumn]), meets
+ * a peg with [pegDirection] (null = no peg / straight fall) and leaves
+ * toward [toColumn] on the next row (or the exit slots after the last).
+ */
+data class PinballTraceStep(
+    val row: Int,
+    val fromColumn: Int,
+    val toColumn: Int,
+    val pegDirection: Int?,
+) {
+    val deflected: Boolean get() = fromColumn != toColumn
+}
+
+object PinballTrace {
+
+    /** Watch/Reveal duration bounds: long enough to track every bounce. */
+    const val MIN_DURATION_MS = 2_500L
+    const val MAX_DURATION_MS = 4_000L
+
+    /** Ball-flow duration for a board with [rows] peg rows (2.5–4 s). */
+    fun durationMs(rows: Int): Long =
+        (900L + rows.coerceAtLeast(1) * 320L).coerceIn(MIN_DURATION_MS, MAX_DURATION_MS)
+
+    /** Per-row steps of [round]'s drop, top to bottom. */
+    fun steps(round: PinballRound): List<PinballTraceStep> =
+        (0 until round.config.rows).map { row ->
+            val from = round.pathColumns[row]
+            PinballTraceStep(
+                row = row,
+                fromColumn = from,
+                toColumn = round.pathColumns[row + 1],
+                pegDirection = round.pegAt(row, from)?.direction,
+            )
+        }
+
+    /**
+     * Ball waypoints as (rowFloat, columnFloat): above the entry slot
+     * (row −1), each peg row at the column the ball arrives in, then the
+     * exit slots (row = rows) at [PinballRound.exitColumn]. Length is
+     * rows + 2; consecutive waypoints are one animation segment.
+     */
+    fun waypoints(round: PinballRound): List<Pair<Float, Float>> {
+        val points = mutableListOf(-1f to round.entryColumn.toFloat())
+        for (row in 0 until round.config.rows) {
+            points.add(row.toFloat() to round.pathColumns[row].toFloat())
+        }
+        points.add(round.config.rows.toFloat() to round.exitColumn.toFloat())
+        return points
+    }
+
+    /**
+     * Ball position (rowFloat, columnFloat) at [progress] 0..1 along
+     * [waypoints]. Each segment is smoothstep-eased so the ball visibly
+     * slows into every peg, bounces, then accelerates away — the bounce
+     * reads at a glance instead of sliding at constant speed.
+     */
+    fun ballPosition(round: PinballRound, progress: Float): Pair<Float, Float> {
+        val points = waypoints(round)
+        val clamped = progress.coerceIn(0f, 1f)
+        val scaled = clamped * (points.size - 1)
+        val segment = scaled.toInt().coerceIn(0, points.size - 2)
+        val local = (scaled - segment).coerceIn(0f, 1f)
+        val eased = local * local * (3f - 2f * local)
+        val (r0, c0) = points[segment]
+        val (r1, c1) = points[segment + 1]
+        return (r0 + (r1 - r0) * eased) to (c0 + (c1 - c0) * eased)
+    }
+
+    /** Trail waypoints up to [progress]: full segments plus the ball. */
+    fun trailPoints(round: PinballRound, progress: Float): List<Pair<Float, Float>> {
+        val points = waypoints(round)
+        val clamped = progress.coerceIn(0f, 1f)
+        val fullSegments = (clamped * (points.size - 1)).toInt()
+            .coerceIn(0, points.size - 1)
+        return points.take(fullSegments + 1) + ballPosition(round, clamped)
+    }
+
+    /**
+     * Peg visibility during the Call beat. Practice and Easy arena keep
+     * the pegs dimmed-visible as a learning scaffold (you just watched
+     * the flow; the board is the memory aid). Standard/Hard arena hides
+     * them so the call stays a recall test at the difficulty the bot
+     * math was tuned for. The entry marker stays visible either way.
+     */
+    fun pegsVisibleInCall(difficulty: BoutDifficulty, practice: Boolean): Boolean =
+        practice || difficulty == BoutDifficulty.EASY
 }
 
 // ---------------------------------------------------------------------------
